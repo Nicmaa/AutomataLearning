@@ -9,6 +9,7 @@ modified during ``transform(X_val)`` or ``transform(X_test)``.
 from __future__ import annotations
 
 import string
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import Final, Literal, Self
@@ -98,9 +99,25 @@ class BaseEncoder(ABC):
         return tuple(np.array(edges, dtype=np.float64, copy=True) for edges in self._discretizer.bin_edges_)
 
     @property
+    def n_bins_(self) -> tuple[int, ...]:
+        """Effective per-feature bin counts learned during ``fit``.
+
+        May be smaller than ``self.n_bins`` when a feature is constant or has
+        too few unique values / duplicate quantiles.
+        """
+        self._check_is_fitted()
+        assert self._discretizer is not None
+        return tuple(max(1, int(count)) for count in self._discretizer.n_bins_)
+
+    @property
     @abstractmethod
     def alphabet(self) -> tuple[str, ...]:
         """Ordered finite alphabet of output symbols produced by this encoder."""
+
+    @property
+    def alphabet_size(self) -> int:
+        """Theoretical encoder alphabet size ``|Sigma|`` expected by learners."""
+        return len(self.alphabet)
 
     @property
     @abstractmethod
@@ -128,8 +145,29 @@ class BaseEncoder(ABC):
             ``self`` for method chaining.
         """
         X_arr = _validate_feature_matrix(X, allow_empty=False)
+        effective_n_bins: int | list[int] = self.n_bins
+        if self.strategy == "kmeans":
+            per_feature_bins: list[int] = []
+            for col_idx in range(X_arr.shape[1]):
+                n_unique = int(np.unique(X_arr[:, col_idx]).size)
+                if 1 < n_unique < self.n_bins:
+                    warnings.warn(
+                        f"Feature {col_idx} has only {n_unique} unique values "
+                        f"(< n_bins={self.n_bins}); reducing k-means bins for "
+                        f"feature {col_idx} to {n_unique}.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    per_feature_bins.append(n_unique)
+                else:
+                    # Constant features (n_unique == 1) are delegated to
+                    # KBinsDiscretizer so they emit its standard warning and
+                    # collapse cleanly to 1 bin.
+                    per_feature_bins.append(self.n_bins)
+            effective_n_bins = per_feature_bins
+
         discretizer = KBinsDiscretizer(
-            n_bins=self.n_bins,
+            n_bins=effective_n_bins,
             encode="ordinal",
             strategy=self.strategy,
             random_state=self.random_seed,

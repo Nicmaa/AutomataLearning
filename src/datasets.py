@@ -7,7 +7,7 @@ from typing import Final
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.preprocessing import LabelEncoder
 from ucimlrepo import fetch_ucirepo
 
@@ -129,6 +129,15 @@ def load_iris() -> TabularDataset:
     return load_uci_dataset("iris")
 
 
+def _validate_random_seed(random_seed: int) -> int:
+    """Validate that ``random_seed`` is a non-boolean integer."""
+    if isinstance(random_seed, bool) or not isinstance(random_seed, int):
+        raise TypeError(
+            f"random_seed must be an integer, got {type(random_seed).__name__}."
+        )
+    return random_seed
+
+
 def stratified_split(
     dataset: TabularDataset,
     test_size: float = 0.2,
@@ -150,15 +159,16 @@ def stratified_split(
     Returns:
         A ``DatasetSplit`` containing the stratified arrays.
     """
-    if not (0.0 < test_size < 1.0):
+    if isinstance(test_size, bool) or not (0.0 < test_size < 1.0):
         raise ValueError(f"test_size must be in (0, 1), got {test_size}.")
-    if not (0.0 <= val_size < 1.0):
+    if isinstance(val_size, bool) or not (0.0 <= val_size < 1.0):
         raise ValueError(f"val_size must be in [0, 1), got {val_size}.")
     if test_size + val_size >= 1.0:
         raise ValueError(
             f"test_size + val_size must be strictly less than 1.0, "
             f"got {test_size + val_size}."
         )
+    _validate_random_seed(random_seed)
 
     X_train_full, X_test, y_train_full, y_test = train_test_split(
         dataset.X,
@@ -195,6 +205,54 @@ def stratified_split(
         X_val=None if X_val is None else np.asarray(X_val, dtype=np.float64),
         y_val=None if y_val is None else np.asarray(y_val, dtype=np.int64),
     )
+
+
+def stratified_kfold_splits(
+    dataset: TabularDataset,
+    n_splits: int = 5,
+    random_seed: int = 42,
+) -> list[DatasetSplit]:
+    """Create reproducible stratified K-Fold train/test splits.
+
+    No preprocessing or discretization is performed here so callers can fit
+    encoders strictly on ``fold.X_train`` inside each fold without data leakage.
+
+    Args:
+        dataset: Loaded ``TabularDataset`` to partition.
+        n_splits: Number of folds, an integer ``>= 2``.
+        random_seed: Explicit random seed controlling fold shuffling.
+
+    Returns:
+        List of ``n_splits`` ``DatasetSplit`` instances (with ``X_val=None`` and
+        ``y_val=None``) whose test sets form a disjoint cover of ``dataset``.
+    """
+    if isinstance(n_splits, bool) or not isinstance(n_splits, int) or n_splits < 2:
+        raise ValueError(f"n_splits must be an integer >= 2, got {n_splits!r}.")
+    _validate_random_seed(random_seed)
+
+    splitter = StratifiedKFold(
+        n_splits=n_splits,
+        shuffle=True,
+        random_state=random_seed,
+    )
+
+    folds: list[DatasetSplit] = []
+    for train_idx, test_idx in splitter.split(dataset.X, dataset.y):
+        folds.append(
+            DatasetSplit(
+                name=dataset.name,
+                uci_id=dataset.uci_id,
+                X_train=np.asarray(dataset.X[train_idx], dtype=np.float64),
+                X_test=np.asarray(dataset.X[test_idx], dtype=np.float64),
+                y_train=np.asarray(dataset.y[train_idx], dtype=np.int64),
+                y_test=np.asarray(dataset.y[test_idx], dtype=np.int64),
+                feature_names=dataset.feature_names,
+                class_names=dataset.class_names,
+                X_val=None,
+                y_val=None,
+            )
+        )
+    return folds
 
 
 def load_dataset_split(

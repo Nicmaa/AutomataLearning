@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+import warnings
+
 import numpy as np
 import pytest
 from sklearn.exceptions import NotFittedError
@@ -24,14 +27,20 @@ def hamming_distance(a: str, b: str) -> int:
 class TestGrayCodeEncoder:
     """Verify Gray code mathematical properties and end-to-end encoding."""
 
-    @pytest.mark.parametrize("n_bins", [2, 3, 4, 5, 7, 8, 12, 16, 32])
+    @pytest.mark.parametrize("n_bins", [2, 3, 4, 5, 7, 8, 9, 12, 16, 32])
     def test_adjacent_bins_differ_by_exactly_one_bit(self, n_bins: int) -> None:
         encoder = GrayCodeEncoder(n_bins=n_bins)
+        expected_width = math.ceil(math.log2(n_bins))
+        assert encoder.bit_width == expected_width
+        assert encoder.symbols_per_feature == expected_width
+        assert encoder.alphabet == ("0", "1")
+        assert encoder.alphabet_size == 2
+
         codes = [encoder.encode_bin(i) for i in range(n_bins)]
 
         # All codes must be unique and have identical fixed bit width
         assert len(set(codes)) == n_bins
-        assert all(len(code) == encoder.bit_width for code in codes)
+        assert all(len(code) == expected_width for code in codes)
         assert all(set(code) <= {"0", "1"} for code in codes)
 
         for i in range(n_bins - 1):
@@ -83,10 +92,12 @@ class TestBinaryEncoder:
         enc4 = BinaryEncoder(n_bins=4)
         assert enc4.bit_width == 2
         assert enc4.alphabet == ("0", "1")
+        assert enc4.alphabet_size == 2
         assert [enc4.encode_bin(i) for i in range(4)] == ["00", "01", "10", "11"]
 
         enc5 = BinaryEncoder(n_bins=5)
-        assert enc5.bit_width == 3
+        assert enc5.bit_width == math.ceil(math.log2(5)) == 3
+        assert enc5.alphabet_size == 2
         assert [enc5.encode_bin(i) for i in range(5)] == [
             "000",
             "001",
@@ -125,6 +136,7 @@ class TestSymbolicEncoder:
         encoder.fit(X_train)
 
         assert encoder.alphabet == ("A", "B", "C", "D")
+        assert encoder.alphabet_size == 4
         assert encoder.symbols_per_feature == 1
 
         X_probe = np.array([[0.5, 3.5], [1.5, 2.5]])
@@ -159,16 +171,21 @@ class TestZeroDataLeakageAndReproducibility:
             encoder.transform(X)
         with pytest.raises(NotFittedError):
             _ = encoder.bin_edges_
+        with pytest.raises(NotFittedError):
+            _ = encoder.n_bins_
 
+    @pytest.mark.parametrize("strategy", ["uniform", "quantile", "kmeans"])
     @pytest.mark.parametrize("encoder_cls", [BinaryEncoder, GrayCodeEncoder, SymbolicEncoder])
     def test_transform_never_mutates_bin_edges_on_test_outliers(
-        self, encoder_cls: type[BaseEncoder]
+        self,
+        strategy: str,
+        encoder_cls: type[BaseEncoder],
     ) -> None:
         rng = np.random.default_rng(42)
         X_train = rng.normal(loc=0.0, scale=1.0, size=(80, 3))
         X_test = np.array([[-1e6, 0.0, 1e6], [1e6, -1e6, 0.5]])
 
-        encoder = encoder_cls(n_bins=4, strategy="uniform", random_seed=42)
+        encoder = encoder_cls(n_bins=4, strategy=strategy, random_seed=42)  # type: ignore[arg-type]
         encoder.fit(X_train)
         edges_before = [edges.copy() for edges in encoder.bin_edges_]
 
@@ -179,15 +196,15 @@ class TestZeroDataLeakageAndReproducibility:
         for before, after in zip(edges_before, edges_after, strict=True):
             np.testing.assert_array_equal(before, after)
 
-        # Extreme values should clip cleanly to lowest (0) and highest (n_bins - 1) bins
+        # Extreme values should clip cleanly to lowest (0) and highest (n_bins_[j] - 1) bins
         expected_low = encoder.encode_bin(0)
-        expected_high = encoder.encode_bin(3)
+        expected_high = encoder.encode_bin(encoder.n_bins_[2] - 1)
         step = encoder.symbols_per_feature
         assert encoded_test[0][:step] == expected_low
         assert encoded_test[0][2 * step : 3 * step] == expected_high
 
         # Confirm bin edges differ from leaking X_test into fit
-        leaked_encoder = encoder_cls(n_bins=4, strategy="uniform", random_seed=42)
+        leaked_encoder = encoder_cls(n_bins=4, strategy=strategy, random_seed=42)  # type: ignore[arg-type]
         leaked_encoder.fit(np.vstack([X_train, X_test]))
         assert not np.allclose(edges_before[0], leaked_encoder.bin_edges_[0])
 
@@ -282,3 +299,103 @@ class TestValidationAndFactory:
     def test_create_encoder_unknown_raises(self) -> None:
         with pytest.raises(ValueError):
             create_encoder("unknown_encoding")
+
+
+class TestDiscretizerEdgeCases:
+    """Verify KBinsDiscretizer behavior on degenerate, sparse, and small inputs."""
+
+    @pytest.mark.parametrize("strategy", ["uniform", "quantile", "kmeans"])
+    @pytest.mark.parametrize("encoder_cls", [BinaryEncoder, GrayCodeEncoder, SymbolicEncoder])
+    def test_constant_feature_warns_and_collapses_to_single_bin(
+        self,
+        strategy: str,
+        encoder_cls: type[BaseEncoder],
+    ) -> None:
+        X_train = np.array([[5.0, 0.0], [5.0, 1.0], [5.0, 2.0], [5.0, 3.0], [5.0, 4.0]])
+        X_test = np.array([[-100.0, 0.5], [5.0, 2.0], [100.0, 3.5]])
+
+        encoder = encoder_cls(n_bins=4, strategy=strategy, random_seed=42)  # type: ignore[arg-type]
+        with pytest.warns(UserWarning, match="constant"):
+            encoder.fit(X_train)
+
+        assert encoder.n_bins_ == (1, 4)
+        # Theoretical alphabet_size remains invariant despite bin reduction
+        expected_sigma = 4 if encoder_cls is SymbolicEncoder else 2
+        assert encoder.alphabet_size == expected_sigma
+
+        test_bins = encoder.discretize(X_test)
+        assert np.all(test_bins[:, 0] == 0)
+        encoded = encoder.transform(X_test)
+        assert all(len(s) == 2 * encoder.symbols_per_feature for s in encoded)
+
+    @pytest.mark.parametrize("strategy", ["quantile", "kmeans"])
+    def test_few_unique_values_warns_and_reports_reduced_n_bins(
+        self, strategy: str
+    ) -> None:
+        # Column 0 has only 2 unique values while n_bins=4
+        X_train = np.array(
+            [
+                [0.0, 0.0],
+                [0.0, 1.0],
+                [0.0, 2.0],
+                [1.0, 3.0],
+                [1.0, 4.0],
+                [1.0, 5.0],
+            ]
+        )
+        encoder = GrayCodeEncoder(n_bins=4, strategy=strategy, random_seed=42)  # type: ignore[arg-type]
+        with pytest.warns(UserWarning):
+            encoder.fit(X_train)
+
+        assert encoder.n_bins_ == (2, 4)
+        assert encoder.alphabet_size == 2
+        encoded = encoder.transform(X_train)
+        assert all(len(s) == 4 for s in encoded)
+        assert all(set(s) <= {"0", "1"} for s in encoded)
+
+    @pytest.mark.parametrize("strategy", ["uniform", "quantile", "kmeans"])
+    def test_fewer_samples_than_n_bins_does_not_crash(self, strategy: str) -> None:
+        X_train = np.array([[0.0, 10.0], [1.0, 20.0]])
+        encoder = GrayCodeEncoder(n_bins=4, strategy=strategy, random_seed=42)  # type: ignore[arg-type]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            encoder.fit(X_train)
+
+        if strategy == "uniform":
+            assert encoder.n_bins_ == (4, 4)
+            assert len(caught) == 0
+        else:
+            assert encoder.n_bins_ == (2, 2)
+            assert len(caught) >= 1
+
+        encoded = encoder.transform(X_train)
+        assert len(encoded) == 2
+        assert all(len(s) == 4 for s in encoded)
+
+    def test_uniform_empty_middle_bins_handle_unseen_test_values(self) -> None:
+        # Gap in training data leaves uniform middle bins [25, 50) and [50, 75) empty
+        X_train = np.array([[0.0], [0.1], [0.2], [100.0]])
+        X_test = np.array([[0.0], [30.0], [60.0], [90.0]])
+
+        encoder = GrayCodeEncoder(n_bins=4, strategy="uniform", random_seed=42)
+        encoder.fit(X_train)
+
+        assert encoder.n_bins_ == (4,)
+        assert encoder.discretize(X_train).ravel().tolist() == [0, 0, 0, 3]
+        assert encoder.discretize(X_test).ravel().tolist() == [0, 1, 2, 3]
+        assert encoder.transform(X_test) == ["00", "01", "11", "10"]
+
+    @pytest.mark.parametrize("strategy", ["quantile", "kmeans"])
+    def test_near_constant_feature_reports_positive_effective_bin_count(
+        self, strategy: str
+    ) -> None:
+        # Total span (3e-10) is below sklearn's 1e-8 bin-width threshold
+        X_train = np.array([[0.0], [1e-10], [2e-10], [3e-10]])
+        encoder = SymbolicEncoder(n_bins=4, strategy=strategy, random_seed=42)  # type: ignore[arg-type]
+        with pytest.warns(UserWarning):
+            encoder.fit(X_train)
+
+        assert encoder.n_bins_ == (1,)
+        assert encoder.alphabet_size == 4
+        assert encoder.discretize(X_train).ravel().tolist() == [0, 0, 0, 0]
+        assert encoder.transform(X_train) == ["A", "A", "A", "A"]

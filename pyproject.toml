@@ -1,0 +1,30 @@
+[project]
+name = "automatalearning"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Nicmaa", email = "nicoma.17fe@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "aalpy>=2.0.1",
+    "matplotlib>=3.11.2",
+    "numpy>=2.4.6",
+    "pandas>=3.1.2",
+    "scikit-learn>=1.9.1",
+    "ucimlrepo>=0.0.7",
+]
+
+[project.scripts]
+automatalearning = "automatalearning:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]

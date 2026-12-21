@@ -22,6 +22,7 @@ This repository implements an experimental pipeline to evaluate passive automata
 4. **Controlled Experiments:** Log every run with its full configuration (dataset, seed, n_bins, discretization method, encoding, learner, hyperparameters) + timestamp + git commit hash into a structured CSV/JSON file in `results/`.
 
 ## 4. Coding & Workflow Standards
+- **Language:** All code, docstrings, comments, and documentation files (including `DESIGN.md` and `README.md`) MUST be written in English.
 - **Commands:** Always run Python and tools via `uv run` (e.g., `uv run pytest`, `uv run ruff check .`, `uv run python src/run_experiment.py`). Never use bare `pip` or global `python`.
 - **Type Hints & Interfaces:** Use Python type hints everywhere. Keep modules decoupled using clean base classes or Protocols (`BaseEncoder`, `BaseLearner`).
 - **Testing Mandate:** Any new encoder, discretization strategy, or metric calculation MUST include unit tests in `tests/` verifying edge cases and known mathematical outputs (e.g., verifying that adjacent bins in `GrayCodeEncoder` differ by exactly 1 bit).

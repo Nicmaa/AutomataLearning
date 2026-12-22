@@ -5,11 +5,6 @@ automata learners (RPNI-DFA, RPNI-Moore, Alergia) against DecisionTree
 baselines (discretized and raw) across datasets, validation folds,
 discretization strategies, bin counts, and string encodings.
 
-All encoders are fitted strictly on ``X_train`` inside each fold/split.
-DecisionTree baselines are deduplicated across irrelevant grid dimensions
-(``decision_tree_raw`` once per fold; ``decision_tree_discretized`` once per
-``(fold, n_bins, discretization)``). Results are persisted to non-overwriting
-per-fold and aggregated summary CSV files under ``results/``.
 """
 
 from __future__ import annotations
@@ -236,6 +231,7 @@ class ExperimentConfig:
                 )
 
         # Deduplicate grid entries while preserving order
+        seeds_clean = tuple(dict.fromkeys(self.seeds))
         datasets_clean = tuple(dict.fromkeys(d.strip().lower() for d in self.datasets))
         n_bins_clean = tuple(dict.fromkeys(self.n_bins_list))
         for n_bins in n_bins_clean:
@@ -290,6 +286,7 @@ class ExperimentConfig:
                 "encodings must be non-empty when running sequence learners."
             )
 
+        object.__setattr__(self, "seeds", seeds_clean)
         object.__setattr__(self, "datasets", datasets_clean)
         object.__setattr__(self, "n_bins_list", n_bins_clean)
         object.__setattr__(self, "discretization_strategies", strategies_clean)

@@ -13,6 +13,7 @@ import pytest
 
 from src.datasets import TabularDataset
 from src.encoders import BaseEncoder
+from src.metrics import compute_majority_class as real_compute_majority_class
 from src.run_experiment import (
     DEFAULT_DISCRETIZATIONS,
     DEFAULT_ENCODINGS,
@@ -21,6 +22,7 @@ from src.run_experiment import (
     PER_FOLD_COLUMNS,
     SUMMARY_GROUP_COLUMNS,
     ExperimentConfig,
+    aggregate_summary,
     allocate_output_paths,
     build_arg_parser,
     config_from_args,
@@ -234,6 +236,7 @@ def test_zero_data_leakage_encoder_fit_only_on_fold_train(
     )
 
     fitted_row_sets: list[set[float]] = []
+    majority_train_lengths: list[int] = []
     original_fit = BaseEncoder.fit
 
     def spy_fit(self: BaseEncoder, X_in: np.ndarray) -> BaseEncoder:
@@ -241,7 +244,13 @@ def test_zero_data_leakage_encoder_fit_only_on_fold_train(
         fitted_row_sets.append(set(arr[:, 0].tolist()))
         return original_fit(self, X_in)
 
+    def spy_majority(y_in: np.ndarray) -> int:
+        arr = np.asarray(y_in, dtype=np.int64)
+        majority_train_lengths.append(int(arr.shape[0]))
+        return real_compute_majority_class(arr)
+
     monkeypatch.setattr(BaseEncoder, "fit", spy_fit)
+    monkeypatch.setattr("src.run_experiment.compute_majority_class", spy_majority)
 
     config = ExperimentConfig(
         datasets=("leak_check",),
@@ -259,6 +268,8 @@ def test_zero_data_leakage_encoder_fit_only_on_fold_train(
 
     # 3 folds * 1 n_bins * 1 strategy * 2 encodings = 6 fit calls
     assert len(fitted_row_sets) == 6
+    # compute_majority_class called strictly once per fold on fold y_train (16 rows, never 24)
+    assert majority_train_lengths == [16, 16, 16]
     all_ids = set(X[:, 0].tolist())
     # Every fit call must receive strictly a proper subset (2/3 of 24 = 16 rows), never all 24
     for row_ids in fitted_row_sets:
@@ -268,6 +279,215 @@ def test_zero_data_leakage_encoder_fit_only_on_fold_train(
     # The 3 folds must cover 3 distinct training subsets
     distinct_train_sets = {frozenset(s) for s in fitted_row_sets}
     assert len(distinct_train_sets) == 3
+
+
+def test_aggregate_summary_handles_nan_and_preserves_decision_trees() -> None:
+    """Verify aggregate_summary handles partial/all NaNs and NaN group keys cleanly."""
+
+    def _base_row(
+        *,
+        learner: str,
+        fold_idx: int,
+        n_bins: int | None,
+        discretization: str,
+        encoding: str,
+        alphabet_size: int | None,
+        accepted_accuracy: float,
+        accepted_f1_macro: float,
+        transition_density: float | None,
+        is_input_complete: bool | None,
+    ) -> dict[str, object]:
+        return {
+            "run_id": "exp_nan_test",
+            "timestamp": "2026-12-22T12:00:00",
+            "git_commit": "abc1234",
+            "dataset": "synth",
+            "validation_mode": "kfold",
+            "n_splits": 3,
+            "fold_idx": fold_idx,
+            "random_seed": 42,
+            "n_bins": n_bins,
+            "discretization": discretization,
+            "encoding": encoding,
+            "alphabet_size": alphabet_size,
+            "learner": learner,
+            "hyperparams_json": "{}",
+            "n_train_samples": 20,
+            "train_conflict_rate": 0.0,
+            "train_accuracy": 1.0,
+            "train_f1_macro": 1.0,
+            "train_rejection_rate": 0.0,
+            "n_test_samples": 10,
+            "n_accepted": 0 if np.isnan(accepted_accuracy) else 10,
+            "n_rejected": 10 if np.isnan(accepted_accuracy) else 0,
+            "rejection_rate": 1.0 if np.isnan(accepted_accuracy) else 0.0,
+            "accuracy_majority_fallback": 0.5,
+            "f1_macro_majority_fallback": 0.4,
+            "accuracy_reject_as_wrong": 0.0 if np.isnan(accepted_accuracy) else accepted_accuracy,
+            "f1_macro_reject_as_wrong": 0.0 if np.isnan(accepted_f1_macro) else accepted_f1_macro,
+            "accepted_accuracy": accepted_accuracy,
+            "accepted_f1_macro": accepted_f1_macro,
+            "n_states": 10,
+            "n_transitions": 20,
+            "max_depth": 3,
+            "transition_density": transition_density,
+            "is_input_complete": is_input_complete,
+            "train_time_s": 0.01,
+            "predict_time_s": 0.001,
+        }
+
+    rows = [
+        # Group 1 (partial NaN: 2 valid values, 1 NaN)
+        _base_row(
+            learner="rpni_dfa",
+            fold_idx=0,
+            n_bins=4,
+            discretization="quantile",
+            encoding="symbolic",
+            alphabet_size=4,
+            accepted_accuracy=0.8,
+            accepted_f1_macro=0.75,
+            transition_density=0.5,
+            is_input_complete=False,
+        ),
+        _base_row(
+            learner="rpni_dfa",
+            fold_idx=1,
+            n_bins=4,
+            discretization="quantile",
+            encoding="symbolic",
+            alphabet_size=4,
+            accepted_accuracy=float("nan"),
+            accepted_f1_macro=float("nan"),
+            transition_density=0.6,
+            is_input_complete=True,
+        ),
+        _base_row(
+            learner="rpni_dfa",
+            fold_idx=2,
+            n_bins=4,
+            discretization="quantile",
+            encoding="symbolic",
+            alphabet_size=4,
+            accepted_accuracy=1.0,
+            accepted_f1_macro=0.95,
+            transition_density=0.7,
+            is_input_complete=False,
+        ),
+        # Group 2 (only 1 non-NaN value -> mean finite, std NaN)
+        _base_row(
+            learner="rpni_moore",
+            fold_idx=0,
+            n_bins=4,
+            discretization="quantile",
+            encoding="symbolic",
+            alphabet_size=4,
+            accepted_accuracy=0.9,
+            accepted_f1_macro=0.88,
+            transition_density=0.5,
+            is_input_complete=False,
+        ),
+        _base_row(
+            learner="rpni_moore",
+            fold_idx=1,
+            n_bins=4,
+            discretization="quantile",
+            encoding="symbolic",
+            alphabet_size=4,
+            accepted_accuracy=float("nan"),
+            accepted_f1_macro=float("nan"),
+            transition_density=0.5,
+            is_input_complete=False,
+        ),
+        # Group 3 (all folds NaN -> mean NaN, std NaN)
+        _base_row(
+            learner="alergia",
+            fold_idx=0,
+            n_bins=4,
+            discretization="quantile",
+            encoding="symbolic",
+            alphabet_size=4,
+            accepted_accuracy=float("nan"),
+            accepted_f1_macro=float("nan"),
+            transition_density=0.4,
+            is_input_complete=False,
+        ),
+        _base_row(
+            learner="alergia",
+            fold_idx=1,
+            n_bins=4,
+            discretization="quantile",
+            encoding="symbolic",
+            alphabet_size=4,
+            accepted_accuracy=float("nan"),
+            accepted_f1_macro=float("nan"),
+            transition_density=0.4,
+            is_input_complete=False,
+        ),
+        # Group 4 (decision_tree_raw with None n_bins & alphabet_size & transition_density)
+        _base_row(
+            learner="decision_tree_raw",
+            fold_idx=0,
+            n_bins=None,
+            discretization="none",
+            encoding="raw",
+            alphabet_size=None,
+            accepted_accuracy=0.95,
+            accepted_f1_macro=0.95,
+            transition_density=None,
+            is_input_complete=True,
+        ),
+        _base_row(
+            learner="decision_tree_raw",
+            fold_idx=1,
+            n_bins=None,
+            discretization="none",
+            encoding="raw",
+            alphabet_size=None,
+            accepted_accuracy=0.85,
+            accepted_f1_macro=0.85,
+            transition_density=None,
+            is_input_complete=True,
+        ),
+    ]
+    per_fold_df = pd.DataFrame(rows, columns=list(PER_FOLD_COLUMNS))
+    for int_col in ("n_bins", "alphabet_size"):
+        per_fold_df[int_col] = pd.array(per_fold_df[int_col], dtype="Int64")
+
+    summary = aggregate_summary(
+        per_fold_df,
+        run_id="exp_nan_test",
+        timestamp="2026-12-22T12:00:00",
+        git_commit="abc1234",
+    )
+    assert len(summary) == 4
+
+    # Partial NaN: mean/std over [0.8, 1.0]
+    dfa_row = summary[summary["learner"] == "rpni_dfa"].iloc[0]
+    assert dfa_row["n_folds"] == 3
+    assert dfa_row["accepted_accuracy_mean"] == pytest.approx(0.9)
+    assert dfa_row["accepted_accuracy_std"] == pytest.approx(
+        float(np.std([0.8, 1.0], ddof=1))
+    )
+    assert dfa_row["is_input_complete_rate"] == pytest.approx(1.0 / 3.0)
+
+    # Single valid value: mean finite, std NaN
+    moore_row = summary[summary["learner"] == "rpni_moore"].iloc[0]
+    assert moore_row["accepted_accuracy_mean"] == pytest.approx(0.9)
+    assert np.isnan(moore_row["accepted_accuracy_std"])
+
+    # All NaN: both mean and std are NaN
+    alergia_row = summary[summary["learner"] == "alergia"].iloc[0]
+    assert np.isnan(alergia_row["accepted_accuracy_mean"])
+    assert np.isnan(alergia_row["accepted_accuracy_std"])
+
+    # decision_tree_raw preserved with pd.NA keys and NaN transition_density
+    dt_row = summary[summary["learner"] == "decision_tree_raw"].iloc[0]
+    assert dt_row["n_folds"] == 2
+    assert pd.isna(dt_row["n_bins"])
+    assert pd.isna(dt_row["alphabet_size"])
+    assert np.isnan(dt_row["transition_density_mean"])
+    assert dt_row["accepted_accuracy_mean"] == pytest.approx(0.9)
 
 
 def test_single_split_mode_and_val_eval(tmp_path: Path) -> None:
@@ -412,3 +632,9 @@ def test_config_validation_errors() -> None:
 
     with pytest.raises(ValueError, match="learner"):
         ExperimentConfig(learners=("unknown_learner",))
+
+
+def test_config_deduplicates_seeds() -> None:
+    """Verify duplicate seeds are deduplicated while preserving order."""
+    cfg = ExperimentConfig(seeds=(42, 7, 42))
+    assert cfg.seeds == (42, 7)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import re
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 if __package__ in (None, ""):
     _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -38,9 +39,16 @@ from src.datasets import (
     stratified_split,
 )
 from src.encoders import (
+    VALID_FEATURE_ORDERS,
     VALID_STRATEGIES,
+    VALID_VERTICAL_STRATEGIES,
     BaseEncoder,
     DiscretizationStrategy,
+    FeatureOrderStrategy,
+    VerticalDiscretizationStrategy,
+    VerticalMode,
+    VerticalPositionalEncoder,
+    compute_feature_order,
     create_encoder,
 )
 from src.learners import (
@@ -51,6 +59,7 @@ from src.learners import (
     create_learner,
 )
 from src.metrics import (
+    compute_conflict_rate,
     compute_majority_class,
     evaluate_predictions,
     evaluate_train_predictions,
@@ -60,14 +69,33 @@ logger = logging.getLogger(__name__)
 
 ValidationMode = Literal["kfold", "single_split"]
 EvalSplit = Literal["test", "val"]
+AlergiaEps = float | Literal["auto"]
 
 DEFAULT_DATASETS: Final[tuple[str, ...]] = ("banknote", "iris")
-DEFAULT_N_BINS: Final[tuple[int, ...]] = (2, 4, 8)
+DEFAULT_N_BINS: Final[tuple[int, ...]] = (2, 4, 8, 16)
 DEFAULT_DISCRETIZATIONS: Final[tuple[DiscretizationStrategy, ...]] = (
+    "uniform",
     "quantile",
-    "kmeans",
 )
-DEFAULT_ENCODINGS: Final[tuple[str, ...]] = ("binary", "gray", "symbolic")
+HORIZONTAL_ENCODINGS: Final[frozenset[str]] = frozenset(
+    {"binary", "gray", "symbolic"}
+)
+VERTICAL_ENCODINGS: Final[frozenset[str]] = frozenset(
+    {"vertical_tuple", "vertical_flat"}
+)
+DEFAULT_ENCODINGS: Final[tuple[str, ...]] = (
+    "binary",
+    "gray",
+    "symbolic",
+    "vertical_tuple",
+    "vertical_flat",
+)
+DEFAULT_VERTICAL_BASE_PRECISIONS: Final[tuple[tuple[int, int], ...]] = (
+    (2, 1),
+    (2, 2),
+    (2, 3),
+    (2, 4),
+)
 DEFAULT_LEARNERS: Final[tuple[str, ...]] = (
     "rpni_dfa",
     "rpni_moore",
@@ -75,8 +103,10 @@ DEFAULT_LEARNERS: Final[tuple[str, ...]] = (
     "decision_tree_discretized",
     "decision_tree_raw",
 )
+DEFAULT_ALERGIA_EPS: Final[tuple[AlergiaEps, ...]] = (0.05,)
+DEFAULT_FEATURE_ORDERS: Final[tuple[FeatureOrderStrategy, ...]] = ("original",)
 
-VALID_ENCODINGS: Final[frozenset[str]] = frozenset({"binary", "gray", "symbolic"})
+VALID_ENCODINGS: Final[frozenset[str]] = HORIZONTAL_ENCODINGS | VERTICAL_ENCODINGS
 VALID_LEARNERS: Final[frozenset[str]] = frozenset(DEFAULT_LEARNERS)
 SEQUENCE_LEARNERS: Final[frozenset[str]] = frozenset(
     {"rpni_dfa", "rpni_moore", "alergia"}
@@ -96,6 +126,10 @@ PER_FOLD_COLUMNS: Final[tuple[str, ...]] = (
     "n_bins",
     "discretization",
     "encoding",
+    "base",
+    "precision",
+    "feature_order",
+    "feature_permutation",
     "alphabet_size",
     "learner",
     "hyperparams_json",
@@ -121,6 +155,7 @@ PER_FOLD_COLUMNS: Final[tuple[str, ...]] = (
     "n_transitions",
     "max_depth",
     "transition_density",
+    "description_length",
     "is_input_complete",
     # Timings
     "train_time_s",
@@ -131,10 +166,12 @@ SUMMARY_GROUP_COLUMNS: Final[tuple[str, ...]] = (
     "dataset",
     "validation_mode",
     "n_splits",
-    "random_seed",
     "n_bins",
     "discretization",
     "encoding",
+    "base",
+    "precision",
+    "feature_order",
     "alphabet_size",
     "learner",
     "hyperparams_json",
@@ -163,6 +200,7 @@ SUMMARY_NUMERIC_COLUMNS: Final[tuple[str, ...]] = (
     "n_transitions",
     "max_depth",
     "transition_density",
+    "description_length",
     # Timings
     "train_time_s",
     "predict_time_s",
@@ -185,13 +223,17 @@ class ExperimentConfig:
         DEFAULT_DISCRETIZATIONS
     )
     encodings: tuple[str, ...] = DEFAULT_ENCODINGS
+    vertical_base_precisions: tuple[tuple[int, int], ...] = (
+        DEFAULT_VERTICAL_BASE_PRECISIONS
+    )
+    feature_orders: tuple[FeatureOrderStrategy, ...] = DEFAULT_FEATURE_ORDERS
     learners: tuple[str, ...] = DEFAULT_LEARNERS
     tag: str = "baseline"
     output_dir: Path = Path("results")
     # Learner-specific hyperparameters
     rpni_algorithm: RPNIAlgorithm = "gsm"
     rpni_input_completeness: InputCompleteness = None
-    alergia_eps: float | Literal["auto"] = 0.05
+    alergia_eps: tuple[AlergiaEps, ...] = DEFAULT_ALERGIA_EPS
     alergia_use_class_priors: bool = True
     dt_max_depth: int | None = None
     dt_min_samples_leaf: int = 1
@@ -260,6 +302,34 @@ class ExperimentConfig:
             if norm not in normalized_encodings:
                 normalized_encodings.append(norm)
 
+        vertical_clean: list[tuple[int, int]] = []
+        for pair in self.vertical_base_precisions:
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(
+                    "Each vertical_base_precisions entry must be a (base, precision) "
+                    f"pair, got {pair!r}."
+                )
+            base_val, prec_val = pair
+            if (
+                isinstance(base_val, bool)
+                or not isinstance(base_val, int)
+                or base_val < 2
+            ):
+                raise ValueError(
+                    f"All vertical bases must be integers >= 2, got {base_val!r}."
+                )
+            if (
+                isinstance(prec_val, bool)
+                or not isinstance(prec_val, int)
+                or prec_val < 1
+            ):
+                raise ValueError(
+                    f"All vertical precisions must be integers >= 1, got {prec_val!r}."
+                )
+            norm_pair = (base_val, prec_val)
+            if norm_pair not in vertical_clean:
+                vertical_clean.append(norm_pair)
+
         normalized_learners: list[str] = []
         for learner_name in self.learners:
             norm = learner_name.strip().lower().replace("-", "_").replace(" ", "_")
@@ -273,24 +343,94 @@ class ExperimentConfig:
         if not normalized_learners:
             raise ValueError("learners must contain at least one learner name.")
 
-        has_discretized_learners = any(
-            name != "decision_tree_raw" for name in normalized_learners
+        feature_orders_clean = tuple(
+            dict.fromkeys(fo.strip().lower() for fo in self.feature_orders)
         )
-        if has_discretized_learners and (not n_bins_clean or not strategies_clean):
+        for fo in feature_orders_clean:
+            if fo not in VALID_FEATURE_ORDERS:
+                raise ValueError(
+                    f"Invalid feature_order {fo!r}. "
+                    f"Must be one of {sorted(VALID_FEATURE_ORDERS)}."
+                )
+        if not feature_orders_clean:
+            raise ValueError("feature_orders must contain at least one strategy.")
+
+        raw_eps_seq: Sequence[Any] = (
+            (self.alergia_eps,)
+            if isinstance(self.alergia_eps, (int, float, str))
+            else self.alergia_eps
+        )
+        alergia_eps_clean: list[AlergiaEps] = []
+        for eps_item in raw_eps_seq:
+            if isinstance(eps_item, str):
+                cleaned_eps = eps_item.strip().lower()
+                if cleaned_eps != "auto":
+                    raise ValueError(
+                        f"Invalid alergia_eps {eps_item!r}. Expected float in (0, 2] or 'auto'."
+                    )
+                norm_eps: AlergiaEps = "auto"
+            elif (
+                isinstance(eps_item, bool)
+                or not isinstance(eps_item, (int, float))
+                or not math.isfinite(float(eps_item))
+                or not (0.0 < float(eps_item) <= 2.0)
+            ):
+                raise ValueError(
+                    f"Invalid alergia_eps {eps_item!r}. Expected float in (0, 2] or 'auto'."
+                )
+            else:
+                norm_eps = float(eps_item)
+            if norm_eps not in alergia_eps_clean:
+                alergia_eps_clean.append(norm_eps)
+        if "alergia" in normalized_learners and not alergia_eps_clean:
+            raise ValueError(
+                "alergia_eps must contain at least one value when running alergia."
+            )
+
+        has_seq_learners = any(
+            name in SEQUENCE_LEARNERS for name in normalized_learners
+        )
+        has_horizontal_encodings = any(
+            enc in HORIZONTAL_ENCODINGS for enc in normalized_encodings
+        )
+        has_vertical_encodings = any(
+            enc in VERTICAL_ENCODINGS for enc in normalized_encodings
+        )
+        needs_horizontal_discretization = (
+            "decision_tree_discretized" in normalized_learners
+            or (has_seq_learners and has_horizontal_encodings)
+        )
+        if needs_horizontal_discretization and (
+            not n_bins_clean or not strategies_clean
+        ):
             raise ValueError(
                 "n_bins_list and discretization_strategies must be non-empty when "
-                "running discretized or sequence learners."
+                "running discretized or horizontal sequence learners."
             )
-        if any(name in SEQUENCE_LEARNERS for name in normalized_learners) and not normalized_encodings:
+        if has_seq_learners and not normalized_encodings:
             raise ValueError(
                 "encodings must be non-empty when running sequence learners."
             )
+        if has_seq_learners and has_vertical_encodings:
+            if not vertical_clean:
+                raise ValueError(
+                    "vertical_base_precisions must be non-empty when running vertical "
+                    "encodings."
+                )
+            if not any(s in VALID_VERTICAL_STRATEGIES for s in strategies_clean):
+                raise ValueError(
+                    "discretization_strategies must contain at least one of "
+                    f"{sorted(VALID_VERTICAL_STRATEGIES)} when running vertical encodings."
+                )
 
         object.__setattr__(self, "seeds", seeds_clean)
         object.__setattr__(self, "datasets", datasets_clean)
         object.__setattr__(self, "n_bins_list", n_bins_clean)
         object.__setattr__(self, "discretization_strategies", strategies_clean)
         object.__setattr__(self, "encodings", tuple(normalized_encodings))
+        object.__setattr__(self, "vertical_base_precisions", tuple(vertical_clean))
+        object.__setattr__(self, "feature_orders", feature_orders_clean)
+        object.__setattr__(self, "alergia_eps", tuple(alergia_eps_clean))
         object.__setattr__(self, "learners", tuple(normalized_learners))
         object.__setattr__(self, "output_dir", Path(self.output_dir))
 
@@ -383,6 +523,8 @@ def _instantiate_learner(
     *,
     random_seed: int,
     alphabet_size: int | None,
+    alergia_eps: AlergiaEps | None = None,
+    n_bins: int | None = None,
 ) -> BaseLearner:
     """Build a learner instance with configured hyperparameters."""
     if learner_name in ("rpni_dfa", "rpni_moore"):
@@ -394,14 +536,25 @@ def _instantiate_learner(
             random_seed=random_seed,
         )
     if learner_name == "alergia":
+        eps_val = config.alergia_eps[0] if alergia_eps is None else alergia_eps
         return create_learner(
             learner_name,
             alphabet_size=alphabet_size,
-            eps=config.alergia_eps,
+            eps=eps_val,
             use_class_priors=config.alergia_use_class_priors,
             random_seed=random_seed,
         )
-    if learner_name in ("decision_tree_discretized", "decision_tree_raw"):
+    if learner_name == "decision_tree_discretized":
+        return create_learner(
+            learner_name,
+            max_depth=config.dt_max_depth,
+            min_samples_leaf=config.dt_min_samples_leaf,
+            min_samples_split=config.dt_min_samples_split,
+            criterion=config.dt_criterion,
+            n_bins=n_bins,
+            random_seed=random_seed,
+        )
+    if learner_name == "decision_tree_raw":
         return create_learner(
             learner_name,
             max_depth=config.dt_max_depth,
@@ -457,6 +610,7 @@ def _fit_evaluate_record(
     y_eval: np.ndarray,
     classes: Sequence[int],
     majority_class: int,
+    train_conflict_rate: float,
     run_id: str,
     timestamp: str,
     git_commit: str,
@@ -468,7 +622,11 @@ def _fit_evaluate_record(
     n_bins: int | None,
     discretization: str,
     encoding: str,
+    feature_order: FeatureOrderStrategy,
+    feature_permutation: str,
     alphabet_size: int | None,
+    base: int | None = None,
+    precision: int | None = None,
 ) -> dict[str, Any]:
     """Fit a learner, evaluate on train and eval sets, and return one log row."""
     t0 = time.perf_counter()
@@ -485,7 +643,7 @@ def _fit_evaluate_record(
         y_train=y_train,
         prediction=train_pred,
         majority_class=majority_class,
-        train_conflict_rate=learner.train_conflict_rate,
+        train_conflict_rate=train_conflict_rate,
         classes=classes,
     )
     test_metrics = evaluate_predictions(
@@ -509,6 +667,10 @@ def _fit_evaluate_record(
         "n_bins": n_bins,
         "discretization": discretization,
         "encoding": encoding,
+        "base": base,
+        "precision": precision,
+        "feature_order": feature_order,
+        "feature_permutation": feature_permutation,
         "alphabet_size": alphabet_size,
         "learner": learner.name,
         "hyperparams_json": hyperparams_json,
@@ -531,6 +693,7 @@ def _fit_evaluate_record(
         "n_transitions": structural.n_transitions,
         "max_depth": structural.max_depth,
         "transition_density": structural.transition_density,
+        "description_length": structural.description_length,
         "is_input_complete": structural.is_input_complete,
         "train_time_s": train_time_s,
         "predict_time_s": predict_time_s,
@@ -544,18 +707,20 @@ def aggregate_summary(
     timestamp: str,
     git_commit: str,
 ) -> pd.DataFrame:
-    """Aggregate per-fold metrics into mean and std per unique configuration.
+    """Aggregate per-fold (and multi-seed) metrics into mean and std per configuration.
 
-    Uses ``dropna=False`` when grouping so configurations with ``None``/``NaN``
-    values in ``n_bins`` or ``alphabet_size`` (such as DecisionTree baselines)
-    are preserved.
+    Groups across ``random_seed`` and ``fold_idx`` (excluding ``random_seed``
+    from ``SUMMARY_GROUP_COLUMNS``) and reports ``n_runs`` (``seed x fold``)
+    and ``n_seeds``. Uses ``dropna=False`` so configurations with ``None``/``NaN``
+    keys (such as DecisionTree baselines or vertical ``n_bins``) are preserved.
     """
     summary_columns: list[str] = [
         "run_id",
         "timestamp",
         "git_commit",
         *SUMMARY_GROUP_COLUMNS,
-        "n_folds",
+        "n_runs",
+        "n_seeds",
     ]
     for col in SUMMARY_NUMERIC_COLUMNS:
         summary_columns.extend((f"{col}_mean", f"{col}_std"))
@@ -581,7 +746,8 @@ def aggregate_summary(
         }
         for col_name, key_val in zip(SUMMARY_GROUP_COLUMNS, group_keys, strict=True):
             row[col_name] = None if pd.isna(key_val) else key_val
-        row["n_folds"] = len(group_df)
+        row["n_runs"] = len(group_df)
+        row["n_seeds"] = int(group_df["random_seed"].nunique(dropna=True))
 
         for col in SUMMARY_NUMERIC_COLUMNS:
             series = pd.to_numeric(group_df[col], errors="coerce")
@@ -603,7 +769,7 @@ def aggregate_summary(
         rows.append(row)
 
     summary_df = pd.DataFrame(rows, columns=summary_columns)
-    for int_col in ("n_bins", "alphabet_size"):
+    for int_col in ("n_bins", "base", "precision", "alphabet_size"):
         summary_df[int_col] = pd.array(summary_df[int_col], dtype="Int64")
     return summary_df
 
@@ -647,16 +813,105 @@ def run_experiments(
     run_dt_raw = "decision_tree_raw" in config.learners
     run_dt_disc = "decision_tree_discretized" in config.learners
     seq_learners = tuple(name for name in config.learners if name in SEQUENCE_LEARNERS)
+    horizontal_encodings = tuple(
+        enc for enc in config.encodings if enc in HORIZONTAL_ENCODINGS
+    )
+    vertical_encodings = tuple(
+        enc for enc in config.encodings if enc in VERTICAL_ENCODINGS
+    )
+    vertical_discretizations: tuple[VerticalDiscretizationStrategy, ...] = tuple(
+        cast(VerticalDiscretizationStrategy, s)
+        for s in config.discretization_strategies
+        if s in VALID_VERTICAL_STRATEGIES
+    )
+    if seq_learners and vertical_encodings:
+        unsupported_v_strats = [
+            s
+            for s in config.discretization_strategies
+            if s not in VALID_VERTICAL_STRATEGIES
+        ]
+        for bad_s in unsupported_v_strats:
+            logger.info(
+                "Skipping discretization=%r for vertical encodings (supported: %s).",
+                bad_s,
+                sorted(VALID_VERTICAL_STRATEGIES),
+            )
+
+    def _run_sequence_learners(
+        *,
+        X_train_seq: list[tuple[str, ...]],
+        X_eval_seq: list[tuple[str, ...]],
+        y_train: np.ndarray,
+        y_eval: np.ndarray,
+        classes: Sequence[int],
+        majority_class: int,
+        dataset_name: str,
+        effective_n_splits: int,
+        fold_idx: int,
+        seed: int,
+        n_bins: int | None,
+        discretization: str,
+        encoding: str,
+        feature_order: FeatureOrderStrategy,
+        feature_permutation: str,
+        alphabet_size: int,
+        eligible_learners: Sequence[str],
+        base: int | None = None,
+        precision: int | None = None,
+    ) -> None:
+        conflict_rate = compute_conflict_rate(X_train_seq, y_train)
+        for learner_name in eligible_learners:
+            eps_values: Sequence[AlergiaEps | None] = (
+                config.alergia_eps if learner_name == "alergia" else (None,)
+            )
+            for eps_val in eps_values:
+                learner = _instantiate_learner(
+                    learner_name,
+                    config,
+                    random_seed=seed,
+                    alphabet_size=alphabet_size,
+                    alergia_eps=eps_val,
+                )
+                rows.append(
+                    _fit_evaluate_record(
+                        learner=learner,
+                        X_train_rep=X_train_seq,
+                        y_train=y_train,
+                        X_eval_rep=X_eval_seq,
+                        y_eval=y_eval,
+                        classes=classes,
+                        majority_class=majority_class,
+                        train_conflict_rate=conflict_rate,
+                        run_id=run_id,
+                        timestamp=timestamp,
+                        git_commit=git_commit,
+                        dataset_name=dataset_name,
+                        validation_mode=config.validation_mode,
+                        effective_n_splits=effective_n_splits,
+                        fold_idx=fold_idx,
+                        random_seed=seed,
+                        n_bins=n_bins,
+                        discretization=discretization,
+                        encoding=encoding,
+                        feature_order=feature_order,
+                        feature_permutation=feature_permutation,
+                        alphabet_size=alphabet_size,
+                        base=base,
+                        precision=precision,
+                    )
+                )
 
     for dataset_name in config.datasets:
         dataset = loader(dataset_name)
         classes = sorted(set(dataset.y.tolist()))
         n_classes = len(classes)
+        n_features = int(dataset.X.shape[1])
+        original_perm_str = ",".join(str(i) for i in range(n_features))
         logger.info(
             "Loaded dataset=%r (n_samples=%d, n_features=%d, n_classes=%d)",
             dataset.name,
             dataset.X.shape[0],
-            dataset.X.shape[1],
+            n_features,
             n_classes,
         )
 
@@ -686,7 +941,8 @@ def run_experiments(
                 X_eval, y_eval = _select_eval_split(split, config.eval_split)
                 majority_class = compute_majority_class(split.y_train)
 
-                # 1. Deduplicated baseline: decision_tree_raw (once per dataset, seed, fold)
+                # 1. Deduplicated baseline: decision_tree_raw
+                #    (once per dataset, seed, fold; feature_order="original" only)
                 if run_dt_raw:
                     dt_raw = _instantiate_learner(
                         "decision_tree_raw",
@@ -703,6 +959,7 @@ def run_experiments(
                             y_eval=y_eval,
                             classes=classes,
                             majority_class=majority_class,
+                            train_conflict_rate=0.0,
                             run_id=run_id,
                             timestamp=timestamp,
                             git_commit=git_commit,
@@ -714,69 +971,132 @@ def run_experiments(
                             n_bins=None,
                             discretization="none",
                             encoding="raw",
+                            feature_order="original",
+                            feature_permutation=original_perm_str,
                             alphabet_size=None,
                         )
                     )
 
-                if not run_dt_disc and not eligible_seq_learners:
-                    continue
+                # Cache original-order horizontal discretizers to reuse cleanly for
+                # decision_tree_discretized without redundant KBinsDiscretizer fits.
+                orig_disc_encoders: dict[tuple[int, DiscretizationStrategy], BaseEncoder] = {}
 
-                # 2. Discretization grid inside each fold (ZERO data leakage)
-                for n_bins in config.n_bins_list:
-                    for discretization in config.discretization_strategies:
-                        discretizing_encoder: BaseEncoder | None = None
+                # 2. Sequence learners across feature orders (ZERO data leakage:
+                #    compute_feature_order & encoder.fit strictly on fold X_train/y_train)
+                if eligible_seq_learners and (horizontal_encodings or vertical_encodings):
+                    for feature_order in config.feature_orders:
+                        perm = compute_feature_order(
+                            split.X_train,
+                            split.y_train,
+                            strategy=feature_order,
+                            random_seed=seed,
+                        )
+                        perm_str = ",".join(str(int(idx)) for idx in perm)
+                        X_train_ord = split.X_train[:, perm]
+                        X_eval_ord = X_eval[:, perm]
 
-                        # 2a. Sequence learners across encodings
-                        if eligible_seq_learners:
-                            for encoding in config.encodings:
-                                encoder = create_encoder(
-                                    encoding=encoding,
-                                    n_bins=n_bins,
-                                    strategy=discretization,
-                                    random_seed=seed,
-                                )
-                                # Strictly fit ONLY on X_train inside this fold
-                                encoder.fit(split.X_train)
-                                if discretizing_encoder is None:
-                                    discretizing_encoder = encoder
+                        # 2a. Horizontal sequence grid
+                        if horizontal_encodings:
+                            for n_bins in config.n_bins_list:
+                                for discretization in config.discretization_strategies:
+                                    for encoding in horizontal_encodings:
+                                        encoder = create_encoder(
+                                            encoding=encoding,
+                                            n_bins=n_bins,
+                                            strategy=discretization,
+                                            random_seed=seed,
+                                        )
+                                        encoder.fit(X_train_ord)
+                                        if (
+                                            feature_order == "original"
+                                            and (n_bins, discretization)
+                                            not in orig_disc_encoders
+                                        ):
+                                            orig_disc_encoders[
+                                                (n_bins, discretization)
+                                            ] = encoder
 
-                                X_train_seq = encoder.transform_sequences(split.X_train)
-                                X_eval_seq = encoder.transform_sequences(X_eval)
-
-                                for learner_name in eligible_seq_learners:
-                                    learner = _instantiate_learner(
-                                        learner_name,
-                                        config,
-                                        random_seed=seed,
-                                        alphabet_size=encoder.alphabet_size,
-                                    )
-                                    rows.append(
-                                        _fit_evaluate_record(
-                                            learner=learner,
-                                            X_train_rep=X_train_seq,
+                                        X_train_seq = encoder.transform_sequences(
+                                            X_train_ord
+                                        )
+                                        X_eval_seq = encoder.transform_sequences(
+                                            X_eval_ord
+                                        )
+                                        _run_sequence_learners(
+                                            X_train_seq=X_train_seq,
+                                            X_eval_seq=X_eval_seq,
                                             y_train=split.y_train,
-                                            X_eval_rep=X_eval_seq,
                                             y_eval=y_eval,
                                             classes=classes,
                                             majority_class=majority_class,
-                                            run_id=run_id,
-                                            timestamp=timestamp,
-                                            git_commit=git_commit,
                                             dataset_name=dataset.name,
-                                            validation_mode=config.validation_mode,
                                             effective_n_splits=effective_n_splits,
                                             fold_idx=fold_idx,
-                                            random_seed=seed,
+                                            seed=seed,
                                             n_bins=n_bins,
                                             discretization=discretization,
                                             encoding=encoding,
+                                            feature_order=feature_order,
+                                            feature_permutation=perm_str,
                                             alphabet_size=encoder.alphabet_size,
+                                            eligible_learners=eligible_seq_learners,
                                         )
-                                    )
 
-                        # 2b. Deduplicated baseline: decision_tree_discretized
-                        #     (once per dataset, seed, fold, n_bins, discretization)
-                        if run_dt_disc:
+                        # 2b. Vertical positional grid on the exact same fold & order
+                        if vertical_encodings:
+                            for base_val, precision_val in config.vertical_base_precisions:
+                                for v_discretization in vertical_discretizations:
+                                    for v_encoding in vertical_encodings:
+                                        v_mode: VerticalMode = (
+                                            "tuple"
+                                            if v_encoding == "vertical_tuple"
+                                            else "flat"
+                                        )
+                                        v_encoder = VerticalPositionalEncoder(
+                                            base=base_val,
+                                            precision=precision_val,
+                                            mode=v_mode,
+                                            discretization=v_discretization,
+                                            random_seed=seed,
+                                        )
+                                        v_encoder.fit(X_train_ord)
+                                        X_train_vseq = v_encoder.transform_sequences(
+                                            X_train_ord
+                                        )
+                                        X_eval_vseq = v_encoder.transform_sequences(
+                                            X_eval_ord
+                                        )
+                                        _run_sequence_learners(
+                                            X_train_seq=X_train_vseq,
+                                            X_eval_seq=X_eval_vseq,
+                                            y_train=split.y_train,
+                                            y_eval=y_eval,
+                                            classes=classes,
+                                            majority_class=majority_class,
+                                            dataset_name=dataset.name,
+                                            effective_n_splits=effective_n_splits,
+                                            fold_idx=fold_idx,
+                                            seed=seed,
+                                            n_bins=None,
+                                            discretization=v_discretization,
+                                            encoding=v_encoding,
+                                            feature_order=feature_order,
+                                            feature_permutation=perm_str,
+                                            alphabet_size=v_encoder.alphabet_size,
+                                            eligible_learners=eligible_seq_learners,
+                                            base=base_val,
+                                            precision=precision_val,
+                                        )
+
+                # 3. Deduplicated baseline: decision_tree_discretized
+                #    (once per dataset, seed, fold, n_bins, discretization;
+                #     feature_order="original" only)
+                if run_dt_disc:
+                    for n_bins in config.n_bins_list:
+                        for discretization in config.discretization_strategies:
+                            discretizing_encoder = orig_disc_encoders.get(
+                                (n_bins, discretization)
+                            )
                             if discretizing_encoder is None:
                                 discretizing_encoder = create_encoder(
                                     encoding="binary",
@@ -790,12 +1110,16 @@ def run_experiments(
                                 split.X_train
                             )
                             X_eval_disc = discretizing_encoder.discretize(X_eval)
+                            disc_conflict_rate = compute_conflict_rate(
+                                X_train_disc, split.y_train
+                            )
 
                             dt_disc = _instantiate_learner(
                                 "decision_tree_discretized",
                                 config,
                                 random_seed=seed,
                                 alphabet_size=None,
+                                n_bins=n_bins,
                             )
                             rows.append(
                                 _fit_evaluate_record(
@@ -806,6 +1130,7 @@ def run_experiments(
                                     y_eval=y_eval,
                                     classes=classes,
                                     majority_class=majority_class,
+                                    train_conflict_rate=disc_conflict_rate,
                                     run_id=run_id,
                                     timestamp=timestamp,
                                     git_commit=git_commit,
@@ -817,12 +1142,14 @@ def run_experiments(
                                     n_bins=n_bins,
                                     discretization=discretization,
                                     encoding="discretized",
+                                    feature_order="original",
+                                    feature_permutation=original_perm_str,
                                     alphabet_size=None,
                                 )
                             )
 
     per_fold_df = pd.DataFrame(rows, columns=list(PER_FOLD_COLUMNS))
-    for int_col in ("n_bins", "alphabet_size"):
+    for int_col in ("n_bins", "base", "precision", "alphabet_size"):
         per_fold_df[int_col] = pd.array(per_fold_df[int_col], dtype="Int64")
     summary_df = aggregate_summary(
         per_fold_df,
@@ -864,6 +1191,26 @@ def _parse_alergia_eps(raw_value: str) -> float | Literal["auto"]:
         raise argparse.ArgumentTypeError(
             f"alergia-eps must be a float or 'auto', got {raw_value!r}."
         ) from exc
+
+
+def _parse_vertical_config(raw_value: str) -> tuple[int, int]:
+    """Parse ``base:precision`` CLI token for VerticalPositionalEncoder."""
+    parts = raw_value.strip().split(":")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(
+            f"vertical-configs entry must be 'base:precision', got {raw_value!r}."
+        )
+    try:
+        base_val, prec_val = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"vertical-configs base and precision must be integers, got {raw_value!r}."
+        ) from exc
+    if base_val < 2 or prec_val < 1:
+        raise argparse.ArgumentTypeError(
+            f"vertical-configs requires base >= 2 and precision >= 1, got {raw_value!r}."
+        )
+    return (base_val, prec_val)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -910,11 +1257,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="test",
         help="Evaluation split in single_split mode (default: test).",
     )
-    parser.add_argument(
+    seed_group = parser.add_mutually_exclusive_group()
+    seed_group.add_argument(
+        "--seeds",
+        nargs="+",
+        type=int,
+        default=None,
+        help=(
+            "One or more random seeds controlling splits, K-Means, feature order, "
+            "and learners (default: 42)."
+        ),
+    )
+    seed_group.add_argument(
         "--seed",
         type=int,
-        default=42,
-        help="Random seed controlling splits, K-Means, and learners (default: 42).",
+        default=None,
+        help="Single random seed alias for --seeds (default: 42).",
     )
     parser.add_argument(
         "--tag",
@@ -927,21 +1285,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
         nargs="+",
         type=int,
         default=list(DEFAULT_N_BINS),
-        help="Bin counts for discretization grid (default: 2 4 8).",
+        help="Bin counts for horizontal discretization grid (default: 2 4 8 16).",
     )
     parser.add_argument(
         "--discretization",
         nargs="+",
         choices=tuple(sorted(VALID_STRATEGIES)),
         default=list(DEFAULT_DISCRETIZATIONS),
-        help="Discretization strategies (default: quantile kmeans).",
+        help="Discretization strategies (default: uniform quantile).",
     )
     parser.add_argument(
         "--encoding",
         nargs="+",
-        choices=("binary", "gray", "symbolic"),
+        choices=("binary", "gray", "symbolic", "vertical_tuple", "vertical_flat"),
         default=list(DEFAULT_ENCODINGS),
-        help="String encodings for automata learners (default: binary gray symbolic).",
+        help=(
+            "String encodings for automata learners "
+            "(default: binary gray symbolic vertical_tuple vertical_flat)."
+        ),
+    )
+    parser.add_argument(
+        "--vertical-configs",
+        nargs="+",
+        type=_parse_vertical_config,
+        default=list(DEFAULT_VERTICAL_BASE_PRECISIONS),
+        help=(
+            "Vertical positional base:precision pairs "
+            "(default: 2:1 2:2 2:3 2:4)."
+        ),
+    )
+    parser.add_argument(
+        "--feature-orders",
+        nargs="+",
+        choices=("original", "mutual_info", "random"),
+        default=list(DEFAULT_FEATURE_ORDERS),
+        help=(
+            "Feature ordering strategies computed inside each training fold "
+            "(default: original)."
+        ),
     )
     parser.add_argument(
         "--learners",
@@ -970,9 +1351,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--alergia-eps",
+        nargs="+",
         type=_parse_alergia_eps,
-        default=0.05,
-        help="Alergia compatibility parameter eps or 'auto' (default: 0.05).",
+        default=list(DEFAULT_ALERGIA_EPS),
+        help="One or more Alergia compatibility eps values or 'auto' (default: 0.05).",
     )
     parser.add_argument(
         "--alergia-no-class-priors",
@@ -1018,6 +1400,13 @@ def config_from_args(args: argparse.Namespace) -> ExperimentConfig:
         if args.rpni_input_completeness == "none"
         else args.rpni_input_completeness
     )
+    if args.seeds is not None:
+        seeds = tuple(args.seeds)
+    elif args.seed is not None:
+        seeds = (args.seed,)
+    else:
+        seeds = (42,)
+
     return ExperimentConfig(
         datasets=tuple(args.datasets),
         validation_mode=args.validation_mode,
@@ -1025,16 +1414,18 @@ def config_from_args(args: argparse.Namespace) -> ExperimentConfig:
         test_size=args.test_size,
         val_size=args.val_size,
         eval_split=args.eval_split,
-        seeds=(args.seed,),
+        seeds=seeds,
         n_bins_list=tuple(args.n_bins),
         discretization_strategies=tuple(args.discretization),
         encodings=tuple(args.encoding),
+        vertical_base_precisions=tuple(args.vertical_configs),
+        feature_orders=tuple(args.feature_orders),
         learners=tuple(args.learners),
         tag=args.tag,
         output_dir=args.output_dir,
         rpni_algorithm=args.rpni_algorithm,
         rpni_input_completeness=completeness,
-        alergia_eps=args.alergia_eps,
+        alergia_eps=tuple(args.alergia_eps),
         alergia_use_class_priors=not args.alergia_no_class_priors,
         dt_max_depth=args.dt_max_depth,
         dt_min_samples_leaf=args.dt_min_samples_leaf,

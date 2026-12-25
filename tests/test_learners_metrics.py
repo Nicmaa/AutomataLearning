@@ -24,6 +24,7 @@ from src.learners import (
 from src.metrics import (
     PredictionResult,
     aggregate_markov_chain_metrics,
+    compute_conflict_rate,
     compute_decision_tree_metrics,
     compute_deterministic_automaton_metrics,
     compute_majority_class,
@@ -65,6 +66,44 @@ class TestPerformanceMetrics:
         assert compute_majority_class([2, 1, 2, 0, 2]) == 2
         # Tie between class 1 and class 3 -> smallest class_id wins
         assert compute_majority_class([3, 1, 3, 1]) == 1
+
+    def test_compute_conflict_rate_sequences_strings_and_arrays(self) -> None:
+        # Sequences with collisions: ("0","0") has 3 colliding samples, ("1","1") has 2 -> 5/7
+        seqs = [
+            ("0", "0"),
+            ("0", "0"),
+            ("0", "0"),
+            ("1", "1"),
+            ("1", "1"),
+            ("0", "1"),
+            ("1", "0"),
+        ]
+        y = np.array([1, 1, 0, 0, 1, 0, 1], dtype=np.int64)
+        assert compute_conflict_rate(seqs, y) == pytest.approx(5.0 / 7.0)
+
+        # String encodings
+        assert compute_conflict_rate(["00", "00", "11", "11"], [0, 1, 1, 1]) == pytest.approx(
+            0.5
+        )
+
+        # 2D discretized integer bin matrix (as passed to decision_tree_discretized)
+        X_disc = np.array([[0, 0], [0, 0], [1, 1], [2, 1]], dtype=np.int64)
+        assert compute_conflict_rate(X_disc, [0, 1, 1, 0]) == pytest.approx(0.5)
+
+        # No conflicts & empty input
+        assert compute_conflict_rate(X_disc, [0, 0, 1, 1]) == pytest.approx(0.0)
+        assert compute_conflict_rate([], []) == pytest.approx(0.0)
+        assert compute_conflict_rate(np.empty((0, 2), dtype=np.int64), []) == pytest.approx(
+            0.0
+        )
+
+        # Validation errors
+        with pytest.raises(TypeError, match="not str/bytes"):
+            compute_conflict_rate("0101", [0, 1, 0, 1])
+        with pytest.raises(ValueError, match="same length"):
+            compute_conflict_rate([("0",), ("1",)], [0])
+        with pytest.raises(ValueError, match="2D array"):
+            compute_conflict_rate(np.array([0, 1]), [0, 1])
 
     def test_zero_rejections_all_policies_agree(self) -> None:
         y_true = np.array([0, 0, 1, 1], dtype=np.int64)
@@ -262,12 +301,95 @@ class TestStructuralMetrics:
         automaton = _DummyDetAutomaton(initial_state=s0, states=[s0, s1, s2, s3])
 
         # Only 2 symbols ('A', 'B') appear, but theoretical encoder alphabet has |Sigma| = 4
-        metrics = compute_deterministic_automaton_metrics(automaton, alphabet_size=4)
+        metrics = compute_deterministic_automaton_metrics(
+            automaton, alphabet_size=4, n_classes=3
+        )
         assert metrics.n_states == 4
         assert metrics.n_transitions == 3
         assert metrics.max_depth == 3
         assert metrics.transition_density == pytest.approx(3.0 / (4 * 4))
         assert metrics.is_input_complete is False
+        expected_dl = 3 * (math.log2(4) + math.log2(4)) + 4 * math.log2(3)
+        assert metrics.description_length == pytest.approx(expected_dl)
+
+    def test_description_length_formulas_dfa_moore_alergia_and_trees(self) -> None:
+        # 1. DFA / Moore exact formula with |S|=4, |T|=6, |Sigma|=2, K=2 and K=3
+        s0 = _DummyDetState("s0")
+        s1 = _DummyDetState("s1")
+        s2 = _DummyDetState("s2")
+        s3 = _DummyDetState("s3")
+        s0.transitions = {"0": s1, "1": s2}
+        s1.transitions = {"0": s2, "1": s3}
+        s2.transitions = {"0": s3}
+        s3.transitions = {"1": s0}
+        det = _DummyDetAutomaton(initial_state=s0, states=[s0, s1, s2, s3])
+
+        dfa_m = compute_deterministic_automaton_metrics(
+            det, alphabet_size=2, n_classes=2
+        )
+        assert dfa_m.description_length == pytest.approx(
+            6 * (math.log2(4) + math.log2(2)) + 4 * math.log2(2)
+        )
+        moore_m = compute_deterministic_automaton_metrics(
+            det, alphabet_size=2, n_classes=3
+        )
+        assert moore_m.description_length == pytest.approx(
+            6 * (math.log2(4) + math.log2(2)) + 4 * math.log2(3)
+        )
+
+        # Edge case: single-state automaton with |Sigma|=1, K=1 -> max(arg, 1) avoids domain errors
+        single = _DummyDetState("only")
+        single_auto = _DummyDetAutomaton(initial_state=single, states=[single])
+        single_m = compute_deterministic_automaton_metrics(
+            single_auto, alphabet_size=1, n_classes=1
+        )
+        assert single_m.description_length == pytest.approx(0.0)
+
+        # 2. Alergia (Markov Chains): sum over classes c of
+        #    |S_c| * log2(|Sigma|) + |T_c| * (log2(|S_c|) + 0.5 * log2(N_c))
+        a0 = _DummyMcState("a0", "__START__")
+        a1 = _DummyMcState("a1", "0")
+        a2 = _DummyMcState("a2", "1")
+        a0.transitions = [(a1, 1.0)]
+        a1.transitions = [(a2, 0.5), (a1, 0.5)]
+        mc_c0 = _DummyMarkovChain(initial_state=a0, states=[a0, a1, a2])
+
+        b0 = _DummyMcState("b0", "__START__")
+        b1 = _DummyMcState("b1", "1")
+        b0.transitions = [(b1, 1.0)]
+        b1.transitions = [(b1, 1.0)]
+        mc_c1 = _DummyMarkovChain(initial_state=b0, states=[b0, b1])
+
+        m_c0 = compute_markov_chain_metrics(mc_c0, alphabet_size=4, n_samples=16)
+        m_c1 = compute_markov_chain_metrics(mc_c1, alphabet_size=4, n_samples=25)
+        expected_c0 = 3 * math.log2(4) + 3 * (math.log2(3) + 0.5 * math.log2(16))
+        expected_c1 = 2 * math.log2(4) + 2 * (math.log2(2) + 0.5 * math.log2(25))
+        assert m_c0.description_length == pytest.approx(expected_c0)
+        assert m_c1.description_length == pytest.approx(expected_c1)
+
+        agg = aggregate_markov_chain_metrics([m_c0, m_c1])
+        assert agg.description_length == pytest.approx(expected_c0 + expected_c1)
+
+        # 3. decision_tree_discretized vs decision_tree_raw
+        X = np.array(
+            [[0, 0, 0], [0, 1, 0], [1, 0, 1], [1, 1, 1]],
+            dtype=np.float64,
+        )
+        y = np.array([0, 0, 1, 1], dtype=np.int64)
+        clf = DecisionTreeClassifier(max_depth=1, random_state=42).fit(X, y)
+
+        # n_nodes=3, n_internal=1, n_leaves=2, d=3, K=2
+        m_raw = compute_decision_tree_metrics(clf, n_bins=None)
+        assert m_raw.description_length is None
+
+        m_disc_l8 = compute_decision_tree_metrics(clf, n_bins=8)
+        expected_l8 = 3 + 1 * (math.log2(3) + math.log2(7)) + 2 * math.log2(2)
+        assert m_disc_l8.description_length == pytest.approx(expected_l8)
+
+        # Edge case L=2 -> max(L - 1, 1) == 1 -> log2(1) == 0.0
+        m_disc_l2 = compute_decision_tree_metrics(clf, n_bins=2)
+        expected_l2 = 3 + 1 * (math.log2(3) + math.log2(1)) + 2 * math.log2(2)
+        assert m_disc_l2.description_length == pytest.approx(expected_l2)
 
     def test_cyclic_automaton_bfs_depth_and_completeness(self) -> None:
         s0 = _DummyDetState("s0")
@@ -402,7 +524,7 @@ class TestRPNILearners:
 
         learner.fit(sequences, y)
         assert learner.is_fitted
-        assert learner.train_conflict_rate == pytest.approx(0.0)
+        assert "random_seed" not in learner.get_hyperparams()
 
         pred = learner.predict(sequences)
         np.testing.assert_array_equal(pred.rejected_mask, np.zeros(4, dtype=np.bool_))
@@ -413,6 +535,12 @@ class TestRPNILearners:
         assert struct.n_transitions >= 1
         assert struct.transition_density is not None
         assert 0.0 <= struct.transition_density <= 1.0
+        assert struct.description_length is not None
+        assert struct.description_length == pytest.approx(
+            struct.n_transitions
+            * (math.log2(max(struct.n_states, 1)) + math.log2(2))
+            + struct.n_states * math.log2(2)
+        )
 
     def test_rpni_dfa_resolves_training_collisions_deterministically(self) -> None:
         # ("0", "0"): 2 votes for class 1, 1 vote for class 0 -> winner 1 (3 colliding samples)
@@ -433,7 +561,7 @@ class TestRPNILearners:
 
         learner = RPNIDFALearner(alphabet_size=2, random_seed=42).fit(sequences, y)
         # 5 out of 7 samples belong to colliding sequences
-        assert learner.train_conflict_rate == pytest.approx(5.0 / 7.0)
+        assert compute_conflict_rate(sequences, y) == pytest.approx(5.0 / 7.0)
 
         probe = [("0", "0"), ("1", "1"), ("0", "1"), ("1", "0")]
         pred = learner.predict(probe)
@@ -486,7 +614,14 @@ class TestRPNILearners:
         assert learner.supports_multiclass is True
         learner.fit(seqs, y)
 
-        assert learner.train_conflict_rate == pytest.approx(3.0 / 5.0)
+        assert compute_conflict_rate(seqs, y) == pytest.approx(3.0 / 5.0)
+        m_struct = learner.get_structural_metrics()
+        assert m_struct.description_length is not None
+        assert m_struct.description_length == pytest.approx(
+            m_struct.n_transitions
+            * (math.log2(max(m_struct.n_states, 1)) + math.log2(4))
+            + m_struct.n_states * math.log2(3)
+        )
 
         pred = learner.predict([("A", "A"), ("B", "B"), ("C", "C"), ("D", "A")])
         assert pred.rejected_mask.tolist() == [False, False, False, True]
@@ -513,8 +648,6 @@ class TestRPNILearners:
                 learner.predict([("0", "1")])
             with pytest.raises(NotFittedError):
                 learner.get_structural_metrics()
-            with pytest.raises(NotFittedError):
-                _ = learner.train_conflict_rate
 
     def test_rpni_predict_resets_state_across_sequences_and_refit_has_no_leakage(
         self,
@@ -547,7 +680,7 @@ class TestRPNILearners:
         seqs = [("0", "0"), ("0", "0")]
         y = np.array([5, 2], dtype=np.int64)
         learner = RPNIDFALearner(alphabet_size=2).fit(seqs, y)
-        assert learner.train_conflict_rate == pytest.approx(1.0)
+        assert compute_conflict_rate(seqs, y) == pytest.approx(1.0)
         pred = learner.predict([("0", "0")])
         assert not pred.rejected_mask[0]
         assert pred.y_pred[0] == 2
@@ -582,7 +715,7 @@ class TestAlergiaLearner:
         assert learner.supports_multiclass is True
 
         learner.fit(seqs, y)
-        assert learner.train_conflict_rate == pytest.approx(0.0)
+        assert "random_seed" not in learner.get_hyperparams()
         assert set(learner.models.keys()) == {0, 1, 2}
 
         pred = learner.predict(
@@ -596,14 +729,16 @@ class TestAlergiaLearner:
         assert pred.rejected_mask.tolist() == [False, False, False, True]
         assert pred.y_pred.tolist() == [0, 1, 2, -1]
 
-        # Verify aggregated structural metrics match manual per-class aggregation
+        # Verify aggregated structural metrics match manual per-class aggregation (including DL)
         agg = learner.get_structural_metrics()
         per_class = [
-            compute_markov_chain_metrics(mc, alphabet_size=4)
+            compute_markov_chain_metrics(mc, alphabet_size=4, n_samples=15)
             for _, mc in sorted(learner.models.items())
         ]
         expected = aggregate_markov_chain_metrics(per_class)
         assert agg == expected
+        assert agg.description_length is not None
+        assert agg.description_length > 0.0
 
     def test_alergia_map_vs_mle_with_imbalanced_priors(self) -> None:
         # Class 0 has 18 copies of ("0", "0"), Class 1 has 2 copies of ("0", "0")
@@ -714,16 +849,21 @@ class TestDecisionTreeLearnerAndIntegration:
         )
         y = np.array([0] * 30 + [1] * 30, dtype=np.int64)
 
-        learner = DecisionTreeLearner(mode=mode, max_depth=3, random_seed=42)
+        learner = DecisionTreeLearner(
+            mode=mode,
+            max_depth=3,
+            n_bins=4 if mode == "discretized" else None,
+            random_seed=42,
+        )
         assert learner.name == expected_name
         assert learner.input_representation == expected_repr
         assert learner.supports_multiclass is True
+        assert "random_seed" not in learner.get_hyperparams()
 
         with pytest.raises(NotFittedError):
             learner.predict(X)
 
         learner.fit(X, y)
-        assert learner.train_conflict_rate == pytest.approx(0.0)
 
         pred = learner.predict(X)
         assert not np.any(pred.rejected_mask)
@@ -739,6 +879,11 @@ class TestDecisionTreeLearnerAndIntegration:
         assert struct.max_depth <= 3
         assert struct.transition_density is None
         assert struct.is_input_complete is True
+        if mode == "discretized":
+            assert struct.description_length is not None
+            assert struct.description_length > 0.0
+        else:
+            assert struct.description_length is None
 
         # Reproducibility with same random_seed
         learner2 = DecisionTreeLearner(mode=mode, max_depth=3, random_seed=42).fit(X, y)

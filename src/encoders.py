@@ -1,9 +1,13 @@
-"""Discretization and string encoding for tabular numerical data.
+"""Discretization, feature ordering, and string encoding for tabular numerical data.
 
-All encoders wrap ``sklearn.preprocessing.KBinsDiscretizer`` with ``encode="ordinal"``
-and enforce strict fit/transform separation to guarantee zero data leakage:
-discretization bin edges are learned exclusively during ``fit(X_train)`` and never
-modified during ``transform(X_val)`` or ``transform(X_test)``.
+Both horizontal encoders (``BaseEncoder`` subclasses) and
+``VerticalPositionalEncoder`` wrap ``sklearn.preprocessing.KBinsDiscretizer``
+with ``encode="ordinal"`` so that horizontal and vertical encodings at equal
+resolution ``L = n_bins = base ** precision`` and discretization strategy
+operate on the exact same bin-index matrix. All encoders and feature ordering
+utilities enforce strict fit/transform separation to guarantee zero data
+leakage: parameters are learned exclusively on ``X_train`` and never modified
+on ``X_val`` or ``X_test``.
 """
 
 from __future__ import annotations
@@ -17,11 +21,20 @@ from typing import Final, Literal, Self
 import numpy as np
 from numpy.typing import ArrayLike
 from sklearn.exceptions import NotFittedError
+from sklearn.feature_selection import mutual_info_classif
 from sklearn.preprocessing import KBinsDiscretizer
 
 DiscretizationStrategy = Literal["uniform", "quantile", "kmeans"]
+VerticalDiscretizationStrategy = Literal["uniform", "quantile"]
+VerticalMode = Literal["tuple", "flat"]
+FeatureOrderStrategy = Literal["original", "mutual_info", "random"]
 
 VALID_STRATEGIES: Final[frozenset[str]] = frozenset({"uniform", "quantile", "kmeans"})
+VALID_VERTICAL_STRATEGIES: Final[frozenset[str]] = frozenset({"uniform", "quantile"})
+VALID_VERTICAL_MODES: Final[frozenset[str]] = frozenset({"tuple", "flat"})
+VALID_FEATURE_ORDERS: Final[frozenset[str]] = frozenset(
+    {"original", "mutual_info", "random"}
+)
 DEFAULT_SYMBOL_ALPHABET: Final[str] = (
     string.ascii_uppercase + string.ascii_lowercase + string.digits
 )
@@ -49,6 +62,139 @@ def _validate_bin_index(bin_index: int, n_bins: int) -> int:
     if not (0 <= index < n_bins):
         raise ValueError(f"bin_index must be in [0, {n_bins - 1}], got {index}.")
     return index
+
+
+def _fit_kbins_discretizer(
+    X_arr: np.ndarray,
+    *,
+    n_bins: int,
+    strategy: DiscretizationStrategy,
+    random_seed: int,
+) -> KBinsDiscretizer:
+    """Fit ``KBinsDiscretizer(encode='ordinal')`` strictly on ``X_arr``."""
+    effective_n_bins: int | list[int] = n_bins
+    if strategy == "kmeans":
+        per_feature_bins: list[int] = []
+        for col_idx in range(X_arr.shape[1]):
+            n_unique = int(np.unique(X_arr[:, col_idx]).size)
+            if 1 < n_unique < n_bins:
+                warnings.warn(
+                    f"Feature {col_idx} has only {n_unique} unique values "
+                    f"(< n_bins={n_bins}); reducing k-means bins for "
+                    f"feature {col_idx} to {n_unique}.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+                per_feature_bins.append(n_unique)
+            else:
+                # Constant features (n_unique == 1) are delegated to
+                # KBinsDiscretizer so they emit its standard warning and
+                # collapse cleanly to 1 bin.
+                per_feature_bins.append(n_bins)
+        effective_n_bins = per_feature_bins
+
+    discretizer = KBinsDiscretizer(
+        n_bins=effective_n_bins,
+        encode="ordinal",
+        strategy=strategy,
+        random_state=random_seed,
+    )
+    discretizer.fit(X_arr)
+    return discretizer
+
+
+def _transform_kbins_discretizer(
+    discretizer: KBinsDiscretizer,
+    n_features_in: int,
+    X: ArrayLike,
+) -> np.ndarray:
+    """Transform ``X`` into an ``int64`` bin-index matrix without mutating state."""
+    X_arr = _validate_feature_matrix(X, allow_empty=True)
+    if X_arr.shape[1] != n_features_in:
+        raise ValueError(
+            f"Expected {n_features_in} features, got {X_arr.shape[1]}."
+        )
+    if X_arr.shape[0] == 0:
+        return np.empty((0, n_features_in), dtype=np.int64)
+
+    ordinal_bins = discretizer.transform(X_arr)
+    return np.asarray(ordinal_bins, dtype=np.int64)
+
+
+def compute_feature_order(
+    X_train: ArrayLike,
+    y_train: ArrayLike,
+    strategy: FeatureOrderStrategy = "original",
+    random_seed: int = 42,
+) -> np.ndarray:
+    """Compute a deterministic feature permutation strictly from training data.
+
+    Args:
+        X_train: 2D finite numeric training feature matrix ``(n_samples, d)``.
+        y_train: 1D integer training labels of length ``n_samples``.
+        strategy: Ordering strategy:
+            - ``"original"``: identity order ``[0, 1, ..., d - 1]``.
+            - ``"mutual_info"``: descending ``mutual_info_classif`` score with
+              deterministic tie-breaking by ascending feature index.
+            - ``"random"``: uniform random permutation via
+              ``np.random.default_rng(random_seed).permutation(d)``.
+        random_seed: Explicit integer seed for deterministic behavior.
+
+    Returns:
+        1D ``int64`` permutation array of shape ``(d,)``.
+    """
+    if strategy not in VALID_FEATURE_ORDERS:
+        raise ValueError(
+            f"Invalid feature_order strategy {strategy!r}. "
+            f"Must be one of {sorted(VALID_FEATURE_ORDERS)}."
+        )
+    if isinstance(random_seed, bool) or not isinstance(random_seed, int):
+        raise TypeError(
+            f"random_seed must be an integer, got {type(random_seed).__name__}."
+        )
+
+    X_arr = _validate_feature_matrix(X_train, allow_empty=False)
+    y_arr = np.asarray(y_train)
+    if y_arr.ndim != 1:
+        raise ValueError(f"Expected 1D target array, got shape {y_arr.shape}.")
+    if y_arr.shape[0] != X_arr.shape[0]:
+        raise ValueError(
+            f"X_train and y_train must have the same length, "
+            f"got {X_arr.shape[0]} and {y_arr.shape[0]}."
+        )
+    if y_arr.dtype == np.bool_ or not np.issubdtype(y_arr.dtype, np.integer):
+        raise TypeError(
+            f"y_train labels must be integers (not bool/float), got dtype {y_arr.dtype}."
+        )
+    y_int = y_arr.astype(np.int64, copy=False)
+
+    n_features = int(X_arr.shape[1])
+    if strategy == "original":
+        return np.arange(n_features, dtype=np.int64)
+    if strategy == "random":
+        return (
+            np.random.default_rng(random_seed)
+            .permutation(n_features)
+            .astype(np.int64)
+        )
+
+    # strategy == "mutual_info"
+    if X_arr.shape[0] < 2:
+        raise ValueError(
+            "mutual_info feature ordering requires at least 2 training samples."
+        )
+    n_neighbors = min(3, X_arr.shape[0] - 1)
+    scores = mutual_info_classif(
+        X_arr,
+        y_int,
+        n_neighbors=n_neighbors,
+        random_state=random_seed,
+    )
+    order = sorted(
+        range(n_features),
+        key=lambda idx: (-float(scores[idx]), idx),
+    )
+    return np.asarray(order, dtype=np.int64)
 
 
 class BaseEncoder(ABC):
@@ -145,35 +291,12 @@ class BaseEncoder(ABC):
             ``self`` for method chaining.
         """
         X_arr = _validate_feature_matrix(X, allow_empty=False)
-        effective_n_bins: int | list[int] = self.n_bins
-        if self.strategy == "kmeans":
-            per_feature_bins: list[int] = []
-            for col_idx in range(X_arr.shape[1]):
-                n_unique = int(np.unique(X_arr[:, col_idx]).size)
-                if 1 < n_unique < self.n_bins:
-                    warnings.warn(
-                        f"Feature {col_idx} has only {n_unique} unique values "
-                        f"(< n_bins={self.n_bins}); reducing k-means bins for "
-                        f"feature {col_idx} to {n_unique}.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                    per_feature_bins.append(n_unique)
-                else:
-                    # Constant features (n_unique == 1) are delegated to
-                    # KBinsDiscretizer so they emit its standard warning and
-                    # collapse cleanly to 1 bin.
-                    per_feature_bins.append(self.n_bins)
-            effective_n_bins = per_feature_bins
-
-        discretizer = KBinsDiscretizer(
-            n_bins=effective_n_bins,
-            encode="ordinal",
+        self._discretizer = _fit_kbins_discretizer(
+            X_arr,
+            n_bins=self.n_bins,
             strategy=self.strategy,
-            random_state=self.random_seed,
+            random_seed=self.random_seed,
         )
-        discretizer.fit(X_arr)
-        self._discretizer = discretizer
         self._n_features_in = int(X_arr.shape[1])
         return self
 
@@ -182,17 +305,11 @@ class BaseEncoder(ABC):
         self._check_is_fitted()
         assert self._discretizer is not None
         assert self._n_features_in is not None
-
-        X_arr = _validate_feature_matrix(X, allow_empty=True)
-        if X_arr.shape[1] != self._n_features_in:
-            raise ValueError(
-                f"Expected {self._n_features_in} features, got {X_arr.shape[1]}."
-            )
-        if X_arr.shape[0] == 0:
-            return np.empty((0, self._n_features_in), dtype=np.int64)
-
-        ordinal_bins = self._discretizer.transform(X_arr)
-        return np.asarray(ordinal_bins, dtype=np.int64)
+        return _transform_kbins_discretizer(
+            self._discretizer,
+            self._n_features_in,
+            X,
+        )
 
     def transform(self, X: ArrayLike) -> list[str]:
         """Encode numerical feature rows into fixed-length strings.
@@ -334,3 +451,179 @@ def create_encoder(
         strategy=strategy,
         random_seed=random_seed,
     )
+
+
+class VerticalPositionalEncoder:
+    """Leakage-free vertical positional digit encoder backed by ``KBinsDiscretizer``.
+
+    For effective resolution ``L = base ** precision``, fits
+    ``KBinsDiscretizer(n_bins=L, encode="ordinal", strategy=discretization)``
+    strictly on ``X_train`` (using the exact same discretization pipeline as
+    ``BaseEncoder``), then decomposes each integer bin index into ``precision``
+    digits in ``base`` from most significant to least significant via exact
+    integer division (``//`` and ``%``).
+
+    Modes:
+        - ``"tuple"``: sequence of length ``precision`` where each token joins the
+          digits of all features at that significance level with ``"_"``
+          (e.g., ``("3_2", "5_0")``). ``alphabet_size = base ** n_features``.
+        - ``"flat"``: sequence of length ``precision * n_features`` interleaved by
+          digit significance across features (e.g., ``("3", "2", "5", "0")``).
+          ``alphabet_size = base``.
+    """
+
+    def __init__(
+        self,
+        base: int,
+        precision: int,
+        mode: VerticalMode = "tuple",
+        discretization: VerticalDiscretizationStrategy = "uniform",
+        random_seed: int = 42,
+    ) -> None:
+        if isinstance(base, bool) or not isinstance(base, int) or base < 2:
+            raise ValueError(f"base must be an integer >= 2, got {base!r}.")
+        if isinstance(precision, bool) or not isinstance(precision, int) or precision < 1:
+            raise ValueError(
+                f"precision must be an integer >= 1, got {precision!r}."
+            )
+        if mode not in VALID_VERTICAL_MODES:
+            raise ValueError(
+                f"Invalid mode {mode!r}. "
+                f"Must be one of {sorted(VALID_VERTICAL_MODES)}."
+            )
+        if discretization not in VALID_VERTICAL_STRATEGIES:
+            raise ValueError(
+                f"Invalid discretization {discretization!r}. "
+                f"Must be one of {sorted(VALID_VERTICAL_STRATEGIES)}."
+            )
+        if isinstance(random_seed, bool) or not isinstance(random_seed, int):
+            raise TypeError(
+                f"random_seed must be an integer, got {type(random_seed).__name__}."
+            )
+
+        self.base: int = base
+        self.precision: int = precision
+        self.n_bins: int = base**precision
+        self.mode: VerticalMode = mode
+        self.discretization: VerticalDiscretizationStrategy = discretization
+        self.random_seed: int = random_seed
+
+        self._discretizer: KBinsDiscretizer | None = None
+        self._n_features_in: int | None = None
+
+    @property
+    def is_fitted(self) -> bool:
+        """Whether the underlying discretizer has been fitted on training data."""
+        return self._discretizer is not None and self._n_features_in is not None
+
+    @property
+    def n_features_in_(self) -> int:
+        """Number of input features observed during ``fit``."""
+        self._check_is_fitted()
+        assert self._n_features_in is not None
+        return self._n_features_in
+
+    @property
+    def bin_edges_(self) -> tuple[np.ndarray, ...]:
+        """Read-only copies of the per-feature bin edges learned during ``fit``."""
+        self._check_is_fitted()
+        assert self._discretizer is not None
+        return tuple(
+            np.array(edges, dtype=np.float64, copy=True)
+            for edges in self._discretizer.bin_edges_
+        )
+
+    @property
+    def n_bins_(self) -> tuple[int, ...]:
+        """Effective per-feature bin counts learned during ``fit``."""
+        self._check_is_fitted()
+        assert self._discretizer is not None
+        return tuple(max(1, int(count)) for count in self._discretizer.n_bins_)
+
+    @property
+    def alphabet_size(self) -> int:
+        """Theoretical encoder alphabet size ``|Sigma|``."""
+        if self.mode == "flat":
+            return self.base
+        self._check_is_fitted()
+        assert self._n_features_in is not None
+        return int(self.base**self._n_features_in)
+
+    def _check_is_fitted(self) -> None:
+        if not self.is_fitted:
+            raise NotFittedError(
+                f"{type(self).__name__} instance is not fitted yet. "
+                "Call 'fit' on training data before calling 'transform_sequences'."
+            )
+
+    def fit(self, X: ArrayLike) -> Self:
+        """Fit ``KBinsDiscretizer(n_bins=base**precision)`` strictly on ``X_train``.
+
+        Args:
+            X: 2D array-like of shape ``(n_samples, n_features)`` from training data.
+
+        Returns:
+            ``self`` for method chaining.
+        """
+        X_arr = _validate_feature_matrix(X, allow_empty=False)
+        self._discretizer = _fit_kbins_discretizer(
+            X_arr,
+            n_bins=self.n_bins,
+            strategy=self.discretization,
+            random_seed=self.random_seed,
+        )
+        self._n_features_in = int(X_arr.shape[1])
+        return self
+
+    def discretize(self, X: ArrayLike) -> np.ndarray:
+        """Transform ``X`` into integer bin indices without mutating fitted state."""
+        self._check_is_fitted()
+        assert self._discretizer is not None
+        assert self._n_features_in is not None
+        return _transform_kbins_discretizer(
+            self._discretizer,
+            self._n_features_in,
+            X,
+        )
+
+    def transform_sequences(self, X: ArrayLike) -> list[tuple[str, ...]]:
+        """Encode rows of ``X`` into vertical positional symbol sequences.
+
+        Args:
+            X: 2D array-like of shape ``(n_samples, n_features)``.
+
+        Returns:
+            List of symbol tuples, one per sample.
+        """
+        bin_matrix = self.discretize(X)
+        n_samples, n_features = bin_matrix.shape
+        if n_samples == 0:
+            return []
+
+        digits = np.empty((n_samples, self.precision, n_features), dtype=np.int64)
+        rem = bin_matrix.copy()
+        for pos in range(self.precision - 1, -1, -1):
+            digits[:, pos, :] = rem % self.base
+            rem = rem // self.base
+
+        if self.mode == "tuple":
+            return [
+                tuple(
+                    "_".join(str(int(digits[i, pos, feat])) for feat in range(n_features))
+                    for pos in range(self.precision)
+                )
+                for i in range(n_samples)
+            ]
+
+        return [
+            tuple(
+                str(int(digits[i, pos, feat]))
+                for pos in range(self.precision)
+                for feat in range(n_features)
+            )
+            for i in range(n_samples)
+        ]
+
+    def fit_transform_sequences(self, X: ArrayLike) -> list[tuple[str, ...]]:
+        """Fit on training features ``X`` and return their vertical sequences."""
+        return self.fit(X).transform_sequences(X)

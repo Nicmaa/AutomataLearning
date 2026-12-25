@@ -8,7 +8,8 @@ metrics on accepted samples and structural complexity metrics.
 
 from __future__ import annotations
 
-from collections import deque
+import math
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -72,6 +73,9 @@ class StructuralMetrics:
             Alergia), or ``None`` for DecisionTree.
         is_input_complete: Whether every state defines transitions for all
             ``|Sigma|`` symbols (``True`` for DecisionTree).
+        description_length: Model description length in bits using
+            ``max(arg, 1)`` inside every ``log2``, or ``None`` when undefined
+            (e.g., ``decision_tree_raw``).
     """
 
     n_states: int
@@ -79,6 +83,7 @@ class StructuralMetrics:
     max_depth: int
     transition_density: float | None
     is_input_complete: bool | None
+    description_length: float | None = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +150,66 @@ def compute_majority_class(y_train: ArrayLike) -> int:
     # np.unique returns sorted classes; np.argmax picks the first max (smallest id).
     best_idx = int(np.argmax(counts))
     return int(unique_classes[best_idx])
+
+
+def compute_conflict_rate(
+    encoded_X: Sequence[Any] | np.ndarray,
+    y: ArrayLike,
+) -> float:
+    """Compute the fraction of samples involved in label collisions after encoding.
+
+    A sample is counted as conflicting if its discrete representation in
+    ``encoded_X`` appears with at least two distinct labels in ``y``. Accepts
+    both sequence encodings (e.g., ``list[tuple[str, ...]]`` or ``list[str]``)
+    and 2D integer bin matrices (``np.ndarray`` from ``encoder.discretize``).
+
+    Args:
+        encoded_X: Encoded representations of shape/length ``n_samples``.
+        y: 1D integer target labels of length ``n_samples``.
+
+    Returns:
+        Conflict rate in ``[0.0, 1.0]`` (``0.0`` for empty inputs).
+    """
+    if isinstance(encoded_X, (str, bytes)):
+        raise TypeError(
+            "encoded_X must be a sequence of encoded samples or 2D array, not str/bytes."
+        )
+
+    y_arr = _validate_int_targets(y, allow_empty=True)
+
+    keys: list[Any]
+    if isinstance(encoded_X, np.ndarray):
+        if encoded_X.ndim != 2:
+            raise ValueError(
+                f"2D array expected for ndarray encoded_X, got shape {encoded_X.shape}."
+            )
+        keys = [tuple(row.tolist()) for row in encoded_X]
+    else:
+        keys = []
+        for item in encoded_X:
+            if isinstance(item, np.ndarray):
+                keys.append(tuple(item.tolist()))
+            elif isinstance(item, (str, bytes)):
+                keys.append(item)
+            else:
+                keys.append(tuple(item))
+
+    if len(keys) != y_arr.shape[0]:
+        raise ValueError(
+            "encoded_X and y must have the same length, "
+            f"got {len(keys)} and {y_arr.shape[0]}."
+        )
+    if len(keys) == 0:
+        return 0.0
+
+    grouped: dict[Any, list[int]] = defaultdict(list)
+    for key, label in zip(keys, y_arr.tolist(), strict=True):
+        grouped[key].append(int(label))
+
+    conflicting_samples = sum(
+        len(labels) for labels in grouped.values() if len(set(labels)) >= 2
+    )
+    return float(conflicting_samples / len(keys))
 
 
 def _resolve_class_list(
@@ -316,17 +381,36 @@ def evaluate_train_predictions(
     )
 
 
+def _log2_pos(value: float) -> float:
+    """Compute ``log2(max(value, 1))`` safely without domain errors."""
+    return math.log2(max(value, 1))
+
+
+def _validate_positive_int(value: int, name: str) -> int:
+    """Validate that a metric parameter is a positive non-boolean integer."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, np.integer))
+        or int(value) < 1
+    ):
+        raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+    return int(value)
+
+
+def _validate_non_negative_int(value: int, name: str) -> int:
+    """Validate that a metric parameter is a non-negative non-boolean integer."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, np.integer))
+        or int(value) < 0
+    ):
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
+    return int(value)
+
+
 def _validate_alphabet_size(alphabet_size: int) -> int:
     """Validate that the theoretical alphabet size is a positive integer."""
-    if (
-        isinstance(alphabet_size, bool)
-        or not isinstance(alphabet_size, (int, np.integer))
-        or int(alphabet_size) < 1
-    ):
-        raise ValueError(
-            f"alphabet_size must be a positive integer, got {alphabet_size!r}."
-        )
-    return int(alphabet_size)
+    return _validate_positive_int(alphabet_size, "alphabet_size")
 
 
 def _bfs_max_depth(
@@ -359,6 +443,7 @@ def _bfs_max_depth(
 def compute_deterministic_automaton_metrics(
     automaton: Any,
     alphabet_size: int,
+    n_classes: int | None = None,
 ) -> StructuralMetrics:
     """Compute structural metrics for a deterministic AALpy automaton (DFA or Moore).
 
@@ -367,11 +452,20 @@ def compute_deterministic_automaton_metrics(
             exposing ``states``, ``initial_state``, and ``state.transitions``).
         alphabet_size: Theoretical encoder alphabet size ``|Sigma|`` (e.g. 2 for
             Binary/Gray, ``n_bins`` for Symbolic).
+        n_classes: Number of classification classes ``K`` used for bit-level
+            description length ``|T| * (log2(|S|) + log2(|Sigma|)) + |S| * log2(K)``.
+            When ``None``, ``description_length`` is ``None``.
 
     Returns:
-        ``StructuralMetrics`` with ``transition_density = |T| / (|S| * |Sigma|)``.
+        ``StructuralMetrics`` with ``transition_density = |T| / (|S| * |Sigma|)``
+        and ``description_length`` in bits.
     """
     sigma = _validate_alphabet_size(alphabet_size)
+    validated_classes = (
+        _validate_positive_int(n_classes, "n_classes")
+        if n_classes is not None
+        else None
+    )
     states = list(automaton.states)
     n_states = len(states)
     n_transitions = sum(len(state.transitions) for state in states)
@@ -383,6 +477,7 @@ def compute_deterministic_automaton_metrics(
             max_depth=0,
             transition_density=0.0,
             is_input_complete=False,
+            description_length=0.0 if validated_classes is not None else None,
         )
 
     observed_symbols = {sym for state in states for sym in state.transitions}
@@ -398,6 +493,14 @@ def compute_deterministic_automaton_metrics(
     )
     transition_density = float(n_transitions / (n_states * sigma))
     is_input_complete = all(len(state.transitions) >= sigma for state in states)
+    description_length = (
+        float(
+            n_transitions * (_log2_pos(n_states) + _log2_pos(sigma))
+            + n_states * _log2_pos(validated_classes)
+        )
+        if validated_classes is not None
+        else None
+    )
 
     return StructuralMetrics(
         n_states=n_states,
@@ -405,19 +508,28 @@ def compute_deterministic_automaton_metrics(
         max_depth=max_depth,
         transition_density=transition_density,
         is_input_complete=is_input_complete,
+        description_length=description_length,
     )
 
 
 def compute_markov_chain_metrics(
     markov_chain: Any,
     alphabet_size: int,
+    n_samples: int | None = None,
 ) -> StructuralMetrics:
     """Compute structural metrics for a single AALpy ``MarkovChain``.
 
     Only transitions with strictly positive probability ``p > 0`` are counted.
     ``transition_density`` uses the theoretical encoder alphabet size ``|Sigma|``.
+    When ``n_samples`` (``N_c``) is provided, computes description length in bits:
+    ``|S_c| * log2(|Sigma|) + |T_c| * (log2(|S_c|) + 0.5 * log2(N_c))``.
     """
     sigma = _validate_alphabet_size(alphabet_size)
+    validated_samples = (
+        _validate_non_negative_int(n_samples, "n_samples")
+        if n_samples is not None
+        else None
+    )
     states = list(markov_chain.states)
     n_states = len(states)
 
@@ -428,6 +540,7 @@ def compute_markov_chain_metrics(
             max_depth=0,
             transition_density=0.0,
             is_input_complete=False,
+            description_length=0.0 if validated_samples is not None else None,
         )
 
     observed_outputs = {
@@ -457,6 +570,14 @@ def compute_markov_chain_metrics(
         >= sigma
         for state in states
     )
+    description_length = (
+        float(
+            n_states * _log2_pos(sigma)
+            + n_transitions * (_log2_pos(n_states) + 0.5 * _log2_pos(validated_samples))
+        )
+        if validated_samples is not None
+        else None
+    )
 
     return StructuralMetrics(
         n_states=n_states,
@@ -464,6 +585,7 @@ def compute_markov_chain_metrics(
         max_depth=max_depth,
         transition_density=transition_density,
         is_input_complete=is_input_complete,
+        description_length=description_length,
     )
 
 
@@ -478,6 +600,7 @@ def aggregate_markov_chain_metrics(
         - ``max_depth``: max across classes
         - ``transition_density``: arithmetic mean across classes
         - ``is_input_complete``: logical AND across classes
+        - ``description_length``: sum across classes (when all classes provide it)
     """
     if len(per_class_metrics) == 0:
         raise ValueError("per_class_metrics must contain at least one element.")
@@ -489,20 +612,36 @@ def aggregate_markov_chain_metrics(
     ]
     mean_density = float(np.mean(densities)) if densities else None
 
+    if all(m.description_length is not None for m in per_class_metrics):
+        total_dl: float | None = float(
+            sum(m.description_length for m in per_class_metrics if m.description_length is not None)
+        )
+    else:
+        total_dl = None
+
     return StructuralMetrics(
         n_states=sum(m.n_states for m in per_class_metrics),
         n_transitions=sum(m.n_transitions for m in per_class_metrics),
         max_depth=max(m.max_depth for m in per_class_metrics),
         transition_density=mean_density,
         is_input_complete=all(bool(m.is_input_complete) for m in per_class_metrics),
+        description_length=total_dl,
     )
 
 
-def compute_decision_tree_metrics(clf: DecisionTreeClassifier) -> StructuralMetrics:
+def compute_decision_tree_metrics(
+    clf: DecisionTreeClassifier,
+    n_bins: int | None = None,
+) -> StructuralMetrics:
     """Compute structural metrics for a fitted ``DecisionTreeClassifier``.
 
     ``transition_density`` is ``None`` because numerical tree splits do not
     operate over a finite symbolic alphabet comparable to automata.
+    When ``n_bins`` (``L``) is provided (for ``decision_tree_discretized``),
+    computes description length in bits:
+    ``n_nodes + n_internal * (log2(d) + log2(max(L - 1, 1))) + n_leaves * log2(K)``.
+    When ``n_bins`` is ``None`` (``decision_tree_raw``), ``description_length``
+    is ``None``.
     """
     check_is_fitted(clf, attributes=["tree_"])
 
@@ -510,10 +649,25 @@ def compute_decision_tree_metrics(clf: DecisionTreeClassifier) -> StructuralMetr
     n_transitions = max(0, n_states - 1)
     max_depth = int(clf.get_depth())
 
+    description_length: float | None = None
+    if n_bins is not None:
+        validated_bins = _validate_positive_int(n_bins, "n_bins")
+        n_leaves = int(clf.get_n_leaves())
+        n_internal = n_states - n_leaves
+        n_features = int(clf.n_features_in_)
+        n_classes = int(clf.n_classes_)
+        description_length = float(
+            n_states
+            + n_internal
+            * (_log2_pos(n_features) + _log2_pos(validated_bins - 1))
+            + n_leaves * _log2_pos(n_classes)
+        )
+
     return StructuralMetrics(
         n_states=n_states,
         n_transitions=n_transitions,
         max_depth=max_depth,
         transition_density=None,
         is_input_complete=True,
+        description_length=description_length,
     )

@@ -157,7 +157,7 @@ def _resolve_alphabet_size(
 def _resolve_sequence_conflicts(
     sequences: Sequence[tuple[str, ...]],
     y: np.ndarray,
-) -> tuple[list[tuple[tuple[str, ...], int]], float]:
+) -> list[tuple[tuple[str, ...], int]]:
     """Deduplicate identical training sequences via deterministic majority vote.
 
     Tie-breaking order:
@@ -166,9 +166,7 @@ def _resolve_sequence_conflicts(
         3. Smallest integer ``class_id``.
 
     Returns:
-        A tuple ``(deduplicated_pairs, train_conflict_rate)``, where
-        ``train_conflict_rate`` is the fraction of training samples belonging to
-        sequences with at least two distinct labels.
+        List of deduplicated ``(sequence, winning_label)`` pairs.
     """
     global_counts: Counter[int] = Counter(y.tolist())
     grouped: dict[tuple[str, ...], list[int]] = defaultdict(list)
@@ -177,20 +175,15 @@ def _resolve_sequence_conflicts(
         grouped[seq].append(int(label))
 
     deduplicated: list[tuple[tuple[str, ...], int]] = []
-    conflicting_samples = 0
-
     for seq, labels in grouped.items():
         local_counts = Counter(labels)
-        if len(local_counts) >= 2:
-            conflicting_samples += len(labels)
         winning_label = max(
             local_counts.keys(),
             key=lambda cls: (local_counts[cls], global_counts[cls], -cls),
         )
         deduplicated.append((seq, winning_label))
 
-    conflict_rate = float(conflicting_samples / len(sequences))
-    return deduplicated, conflict_rate
+    return deduplicated
 
 
 class BaseLearner(ABC):
@@ -205,7 +198,6 @@ class BaseLearner(ABC):
         self.alphabet_size: int | None = _validate_optional_alphabet_size(alphabet_size)
         self.random_seed: int = _validate_random_seed(random_seed)
         self._is_fitted: bool = False
-        self._train_conflict_rate: float = 0.0
 
     @property
     @abstractmethod
@@ -226,12 +218,6 @@ class BaseLearner(ABC):
     def is_fitted(self) -> bool:
         """Whether ``fit`` has been called successfully."""
         return self._is_fitted
-
-    @property
-    def train_conflict_rate(self) -> float:
-        """Fraction of training samples with conflicting labels on identical strings."""
-        self._check_is_fitted()
-        return self._train_conflict_rate
 
     def _check_is_fitted(self) -> None:
         if not self._is_fitted:
@@ -290,7 +276,6 @@ class _BaseRPNILearner(BaseLearner):
         return {
             "algorithm": self.algorithm,
             "input_completeness": self.input_completeness,
-            "random_seed": self.random_seed,
         }
 
 
@@ -299,7 +284,7 @@ class RPNIDFALearner(_BaseRPNILearner):
 
     Supports binary classification only (``supports_multiclass = False``).
     Discretization collisions in training are resolved via deterministic
-    majority voting and reported via ``train_conflict_rate``.
+    majority voting.
     """
 
     def __init__(
@@ -351,7 +336,7 @@ class RPNIDFALearner(_BaseRPNILearner):
 
         effective_alphabet_size = _resolve_alphabet_size(self.alphabet_size, sequences)
         neg_class, pos_class = classes[0], classes[1]
-        deduplicated, conflict_rate = _resolve_sequence_conflicts(sequences, y_arr)
+        deduplicated = _resolve_sequence_conflicts(sequences, y_arr)
         rpni_data = [(seq, label == pos_class) for seq, label in deduplicated]
 
         automaton = run_RPNI(
@@ -369,7 +354,6 @@ class RPNIDFALearner(_BaseRPNILearner):
         self._automaton = automaton
         self._neg_class = neg_class
         self._pos_class = pos_class
-        self._train_conflict_rate = conflict_rate
         self._effective_alphabet_size = effective_alphabet_size
         self._is_fitted = True
         return self
@@ -409,6 +393,7 @@ class RPNIDFALearner(_BaseRPNILearner):
         return compute_deterministic_automaton_metrics(
             self._automaton,
             alphabet_size=self._effective_alphabet_size,
+            n_classes=2,
         )
 
 
@@ -461,7 +446,7 @@ class RPNIMooreLearner(_BaseRPNILearner):
 
         effective_alphabet_size = _resolve_alphabet_size(self.alphabet_size, sequences)
         classes = sorted(set(y_arr.tolist()))
-        deduplicated, conflict_rate = _resolve_sequence_conflicts(sequences, y_arr)
+        deduplicated = _resolve_sequence_conflicts(sequences, y_arr)
 
         automaton = run_RPNI(
             deduplicated,
@@ -477,7 +462,6 @@ class RPNIMooreLearner(_BaseRPNILearner):
 
         self._automaton = automaton
         self._classes_set = set(classes)
-        self._train_conflict_rate = conflict_rate
         self._effective_alphabet_size = effective_alphabet_size
         self._is_fitted = True
         return self
@@ -524,6 +508,7 @@ class RPNIMooreLearner(_BaseRPNILearner):
         return compute_deterministic_automaton_metrics(
             self._automaton,
             alphabet_size=self._effective_alphabet_size,
+            n_classes=len(self._classes_set),
         )
 
 
@@ -680,7 +665,6 @@ class AlergiaLearner(BaseLearner):
         self._models = models
         self._class_counts = class_counts
         self._log_priors = log_priors
-        self._train_conflict_rate = 0.0
         self._effective_alphabet_size = effective_alphabet_size
         self._is_fitted = True
         return self
@@ -723,6 +707,7 @@ class AlergiaLearner(BaseLearner):
             compute_markov_chain_metrics(
                 self._models[cls],
                 alphabet_size=self._effective_alphabet_size,
+                n_samples=self._class_counts[cls],
             )
             for cls in sorted(self._models.keys())
         ]
@@ -731,7 +716,6 @@ class AlergiaLearner(BaseLearner):
     def get_hyperparams(self) -> dict[str, Any]:
         return {
             "eps": self.eps,
-            "random_seed": self.random_seed,
             "use_class_priors": self.use_class_priors,
         }
 
@@ -753,6 +737,7 @@ class DecisionTreeLearner(BaseLearner):
         min_samples_leaf: int = 1,
         min_samples_split: int = 2,
         criterion: TreeCriterion = "gini",
+        n_bins: int | None = None,
         random_seed: int = 42,
     ) -> None:
         super().__init__(alphabet_size=None, random_seed=random_seed)
@@ -764,12 +749,20 @@ class DecisionTreeLearner(BaseLearner):
             raise ValueError(
                 f"Invalid criterion {criterion!r}. Expected 'gini', 'entropy', or 'log_loss'."
             )
+        if n_bins is not None:
+            if mode == "raw":
+                raise ValueError("n_bins must be None when mode='raw'.")
+            if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins < 2:
+                raise ValueError(
+                    f"n_bins must be an integer >= 2 or None, got {n_bins!r}."
+                )
 
         self.mode: Literal["discretized", "raw"] = mode
         self.max_depth: int | None = max_depth
         self.min_samples_leaf: int = min_samples_leaf
         self.min_samples_split: int = min_samples_split
         self.criterion: TreeCriterion = criterion
+        self.n_bins: int | None = n_bins
 
         self._clf: DecisionTreeClassifier | None = None
         self._n_features_in: int | None = None
@@ -816,7 +809,6 @@ class DecisionTreeLearner(BaseLearner):
 
         self._clf = clf
         self._n_features_in = int(X_arr.shape[1])
-        self._train_conflict_rate = 0.0
         self._is_fitted = True
         return self
 
@@ -843,7 +835,10 @@ class DecisionTreeLearner(BaseLearner):
     def get_structural_metrics(self) -> StructuralMetrics:
         self._check_is_fitted()
         assert self._clf is not None
-        return compute_decision_tree_metrics(self._clf)
+        return compute_decision_tree_metrics(
+            self._clf,
+            n_bins=self.n_bins if self.mode == "discretized" else None,
+        )
 
     def get_hyperparams(self) -> dict[str, Any]:
         return {
@@ -851,7 +846,6 @@ class DecisionTreeLearner(BaseLearner):
             "max_depth": self.max_depth,
             "min_samples_leaf": self.min_samples_leaf,
             "min_samples_split": self.min_samples_split,
-            "random_seed": self.random_seed,
         }
 
 
